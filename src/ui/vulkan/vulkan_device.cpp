@@ -126,25 +126,35 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       return nullptr;
     }
     if (!supported_features.vertexPipelineStoresAndAtomics) {
+      // Many mobile GPUs (e.g. Mali) report this false even when usable for most
+      // titles. Rejecting the device means no rendering at all on those parts, so
+      // continue without it — vertex-stage stores/atomics (memexport, some Xenos
+      // paths) may be wrong, but the bulk of rendering works. The feature is only
+      // enabled below if actually supported, so device creation stays valid.
       REXLOG_WARN(
-          "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, which "
-          "is required for Vulkan GPU emulation parity",
+          "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics; "
+          "continuing without it (some GPU-emulation paths may be incorrect).",
           properties.deviceName);
-      return nullptr;
     }
+    // On Android (Mali Valhall) these are commonly unsupported. They gate
+    // wireframe (fillModeNonSolid) and geometry-shader primitive paths, which
+    // most gameplay doesn't need — warn and continue instead of rejecting the
+    // only GPU on the device.
     if (REXCVAR_GET(vulkan_require_geometry_shader) && !supported_features.geometryShader) {
       REXLOG_WARN(
-          "Vulkan device '{}' doesn't support geometryShader, but "
-          "vulkan_require_geometry_shader=true",
+          "Vulkan device '{}' doesn't support geometryShader; continuing without it.",
           properties.deviceName);
+#if !REX_PLATFORM_ANDROID
       return nullptr;
+#endif
     }
     if (REXCVAR_GET(vulkan_require_fill_mode_non_solid) && !supported_features.fillModeNonSolid) {
       REXLOG_WARN(
-          "Vulkan device '{}' doesn't support fillModeNonSolid, but "
-          "vulkan_require_fill_mode_non_solid=true",
+          "Vulkan device '{}' doesn't support fillModeNonSolid; continuing without it.",
           properties.deviceName);
+#if !REX_PLATFORM_ANDROID
       return nullptr;
+#endif
     }
   }
 
@@ -290,6 +300,27 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
           *requested_extension_it->second = true;
         }
       }
+
+      // Diagnostic: report whether the tile-local EDRAM extensions are present.
+      // These would let EDRAM emulation keep render targets on-chip instead of
+      // resolving through main memory — the key perf path for a tile-based GPU.
+      auto has_ext = [&](const char* name) {
+        for (const VkExtensionProperties& e : supported_extensions) {
+          if (std::strcmp(e.extensionName, name) == 0) {
+            return true;
+          }
+        }
+        return false;
+      };
+      REXLOG_INFO(
+          "Tile-local EDRAM extension availability on '{}': "
+          "EXT_rasterization_order_attachment_access={}, "
+          "ARM_rasterization_order_attachment_access={}, EXT_shader_tile_image={}, "
+          "KHR_dynamic_rendering_local_read={}",
+          properties.deviceName, has_ext("VK_EXT_rasterization_order_attachment_access"),
+          has_ext("VK_ARM_rasterization_order_attachment_access"),
+          has_ext("VK_EXT_shader_tile_image"),
+          has_ext("VK_KHR_dynamic_rendering_local_read"));
     }
   }
 

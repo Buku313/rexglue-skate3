@@ -42,8 +42,14 @@
 #include <rex/version.h>
 
 #if REX_PLATFORM_LINUX
-#include <gnu/libc-version.h>
+#if !REX_PLATFORM_ANDROID
+#include <gnu/libc-version.h>  // glibc-only; bionic has no libc version header
+#endif
 #include <sys/utsname.h>
+#endif
+
+#if REX_PLATFORM_ANDROID
+#include <SDL3/SDL_system.h>  // SDL_GetAndroidInternalStoragePath
 #endif
 
 #include <fmt/format.h>
@@ -152,7 +158,9 @@ void LogLinuxRuntimeDiagnostics() {
   if (uname(&uts) == 0) {
     REXLOG_INFO("  Kernel: {} {} {}", uts.sysname, uts.release, uts.machine);
   }
+#if !REX_PLATFORM_ANDROID
   REXLOG_INFO("  glibc: {}", gnu_get_libc_version());
+#endif
 
 #if defined(__clang__)
   REXLOG_INFO("  Compiler: clang {}", __clang_version__);
@@ -268,6 +276,13 @@ bool ReXApp::OnInitialize() {
 
 bool ReXApp::SetupEnvironment() {
   auto exe_dir = rex::filesystem::GetExecutableFolder();
+#if REX_PLATFORM_ANDROID
+  // On Android the executable folder is /system/bin (read-only). Logs, config,
+  // and user data must live in the app's private internal storage.
+  if (const char* internal = SDL_GetAndroidInternalStoragePath(); internal && *internal) {
+    exe_dir = internal;
+  }
+#endif
   auto config_path = exe_dir / (std::string(GetName()) + ".toml");
 
   // Load config before resolving cvar-backed paths such as game_data_root.
@@ -303,6 +318,13 @@ bool ReXApp::SetupEnvironment() {
   if (!game_data_cvar.empty()) {
     game_dir = game_data_cvar;
   }
+#if REX_PLATFORM_ANDROID
+  // Default to the fixed external-storage location the player installs the dump
+  // into (see android/README.md). No build-host path applies on device.
+  if (game_dir.empty()) {
+    game_dir = "/sdcard/skate3";
+  }
+#endif
 
   // User data: cvar override, or platform user directory
   std::filesystem::path user_dir;
@@ -314,7 +336,11 @@ bool ReXApp::SetupEnvironment() {
     user_dir = user_data_cvar;
   }
   if (user_dir.empty()) {
+#if REX_PLATFORM_ANDROID
+    user_dir = exe_dir / "user";  // app-private internal storage
+#else
     user_dir = rex::filesystem::GetUserFolder() / GetName();
+#endif
   }
 
   // Update data: cvar override, or empty (opt-in)

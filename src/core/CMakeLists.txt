@@ -53,7 +53,6 @@ elseif(UNIX)
         dynlib_posix.cpp
         exception_handler_posix.cpp
         filesystem_posix.cpp
-        fiber_posix.cpp
         mapped_memory_posix.cpp
         math_gcc.cpp
         memory_posix.cpp
@@ -63,6 +62,21 @@ elseif(UNIX)
         system_posix.cpp
         threading_posix.cpp
     )
+    if(ANDROID)
+        # bionic lacks the ucontext switching API, so Android uses a dedicated
+        # aarch64 fiber backend instead of fiber_posix.cpp. It also needs the
+        # process-level Android glue (GetAndroidApiLevel, etc.).
+        target_sources(rexcore PRIVATE
+            fiber_android.cpp
+            main_android.cpp
+            filesystem_android.cpp
+        )
+        # NDK libc++ keeps std::jthread / std::stop_token behind the
+        # experimental flag (used by timer_queue.cpp).
+        target_compile_definitions(rexcore PRIVATE _LIBCPP_ENABLE_EXPERIMENTAL)
+    else()
+        target_sources(rexcore PRIVATE fiber_posix.cpp)
+    endif()
 endif()
 
 target_include_directories(rexcore PUBLIC
@@ -76,7 +90,10 @@ target_include_directories(rexcore PRIVATE
     ${PROJECT_SOURCE_DIR}/thirdparty/cli11/include
 )
 
-if(UNIX)
+if(ANDROID)
+    # bionic folds pthread and librt into libc; only libdl is separate.
+    target_link_libraries(rexcore PRIVATE dl)
+elseif(UNIX)
     target_link_libraries(rexcore PRIVATE pthread dl)
     if(NOT APPLE)
         target_link_libraries(rexcore PRIVATE rt)

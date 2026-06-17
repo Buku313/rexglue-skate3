@@ -13,6 +13,10 @@
 #include <rex/logging.h>
 #include <rex/platform.h>
 #include <rex/ui/surface_sdl.h>
+#if REX_PLATFORM_ANDROID
+#include <rex/ui/surface_android.h>
+#include <SDL3/SDL_properties.h>
+#endif
 #include <rex/ui/virtual_key.h>
 
 #include <SDL3/SDL_hints.h>
@@ -417,6 +421,10 @@ bool SDLWindow::OpenImpl() {
 
   WindowMap().emplace(SDL_GetWindowID(window_), this);
 
+#if !REX_PLATFORM_ANDROID
+  // macOS presents through a Metal view (MoltenVK). Android presents directly
+  // against the window's ANativeWindow via VK_KHR_android_surface, so no view
+  // is created here.
   metal_view_ = SDL_Metal_CreateView(window_);
   if (!metal_view_) {
     REXLOG_ERROR("SDLWindow: Failed to create Metal view: {}", SDL_GetError());
@@ -435,6 +443,7 @@ bool SDLWindow::OpenImpl() {
     window_ = nullptr;
     return false;
   }
+#endif  // !REX_PLATFORM_ANDROID
 
   dpi_ = QueryDpi();
   SDL_ShowWindow(window_);
@@ -521,10 +530,19 @@ void SDLWindow::FocusImpl() {
 }
 
 std::unique_ptr<Surface> SDLWindow::CreateSurfaceImpl(Surface::TypeFlags allowed_types) {
+#if REX_PLATFORM_ANDROID
+  if (!(allowed_types & Surface::kTypeFlag_AndroidNativeWindow)) {
+    return nullptr;
+  }
+  // Pass the SDL window; the surface fetches the ANativeWindow fresh on use so
+  // it can't dangle across Android surface destroy/recreate.
+  return std::make_unique<AndroidNativeWindowSurface>(window_);
+#else
   if (!(allowed_types & Surface::kTypeFlag_SDLMetalView)) {
     return nullptr;
   }
   return std::make_unique<SDLMetalViewSurface>(window_, metal_view_, metal_layer_);
+#endif
 }
 
 void SDLWindow::RequestPaintImpl() {

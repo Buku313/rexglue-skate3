@@ -873,11 +873,20 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
       case Surface::kTypeIndex_AndroidNativeWindow: {
         auto& android_native_window_surface =
             static_cast<const AndroidNativeWindowSurface&>(new_surface);
+        ANativeWindow* native_window = android_native_window_surface.window();
+        if (native_window == nullptr) {
+          // The Android surface is mid-(re)creation (SDL hasn't published the
+          // ANativeWindow yet). Defer; the presenter reconnects on the next
+          // surface-changed event. Passing null to the driver would crash.
+          REXLOG_WARN(
+              "VulkanPresenter: ANativeWindow not ready, deferring surface connect");
+          return SurfacePaintConnectResult::kFailureSurfaceUnusable;
+        }
         VkAndroidSurfaceCreateInfoKHR surface_create_info;
         surface_create_info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
         surface_create_info.pNext = nullptr;
         surface_create_info.flags = 0;
-        surface_create_info.window = android_native_window_surface.window();
+        surface_create_info.window = native_window;
         vulkan_surface_create_result = ifn.vkCreateAndroidSurfaceKHR(
             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
       } break;

@@ -252,7 +252,9 @@ set(SDL_TEST OFF CACHE BOOL "" FORCE)
 set(SDL_UNIX_CONSOLE_BUILD ON CACHE BOOL "" FORCE)
 
 # Disable unused subsystems
-if(APPLE)
+if(APPLE OR ANDROID)
+    # Android needs SDL's video backend for the window + ANativeWindow used to
+    # build the Vulkan surface (VK_KHR_android_surface).
     set(SDL_VIDEO ON CACHE BOOL "" FORCE)
 else()
     set(SDL_VIDEO OFF CACHE BOOL "" FORCE)
@@ -284,8 +286,8 @@ set(SDL_DISKAUDIO OFF CACHE BOOL "" FORCE)
 set(SDL_DUMMYAUDIO OFF CACHE BOOL "" FORCE)
 set(SDL_DUMMYVIDEO OFF CACHE BOOL "" FORCE)
 
-# Linux audio backends
-if(UNIX AND NOT APPLE)
+# Linux audio backends (Android uses aaudio/opensles, not ALSA/PulseAudio)
+if(UNIX AND NOT APPLE AND NOT ANDROID)
     set(SDL_ALSA              ON  CACHE BOOL "" FORCE)
     set(SDL_ALSA_SHARED       ON  CACHE BOOL "" FORCE)
     set(SDL_PULSEAUDIO        ON  CACHE BOOL "" FORCE)
@@ -547,6 +549,13 @@ if(IS_ARM64)
         HAVE_ARMV8=1
         HAVE_INLINE_ASM=1
     )
+    if(ANDROID)
+        # On ELF, FFmpeg's global asm tables (ff_cos_* etc.) are preemptible by
+        # default, which breaks the NEON .S adrp/add (PC-relative) addressing in a
+        # shared lib. Hidden visibility makes them non-preemptible, matching how
+        # the same .S already links in the macOS arm64 dylib.
+        target_compile_options(libavutil PRIVATE -fvisibility=hidden)
+    endif()
 endif()
 
 target_include_directories(libavutil
@@ -674,6 +683,11 @@ if(IS_ARM64)
         HAVE_ARMV8=1
         HAVE_INLINE_ASM=1
     )
+    if(ANDROID)
+        # See libavutil note: hidden visibility fixes ELF symbol preemption for
+        # the NEON .S tables in the shared lib.
+        target_compile_options(libavcodec PRIVATE -fvisibility=hidden)
+    endif()
 endif()
 
 target_include_directories(libavcodec BEFORE PRIVATE "${FFMPEG_OVERLAY_BUILD_DIR}")

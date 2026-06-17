@@ -61,6 +61,13 @@ REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
                     "Read render-to-texture results on the CPU")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+// Diagnostics: periodically log per-frame render-pass-break count (tile flushes
+// on a TBDR like Mali). High counts indicate the EDRAM resolve path is splitting
+// the scene into many passes — the prime mobile-GPU cost.
+REXCVAR_DEFINE_BOOL(vulkan_frame_stats, false, "GPU/Vulkan",
+                    "Periodically log per-frame render-pass-break counts for perf analysis")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(vulkan_readback_memexport, false, "GPU/Vulkan",
                     "Read data written by memory export in shaders on the CPU")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -1328,13 +1335,20 @@ bool VulkanCommandProcessor::SetupContext() {
     return false;
   }
   if (!device_properties.vertexPipelineStoresAndAtomics) {
+#if REX_PLATFORM_ANDROID
+    // Mali lacks this; proceed anyway (vertex-stage memexport paths may be
+    // wrong, but most rendering works). See vulkan_device.cpp.
+    REXGPU_WARN(
+        "Vulkan vertexPipelineStoresAndAtomics unsupported; continuing on Android.");
+#else
     REXGPU_ERROR(
         "Vulkan vertexPipelineStoresAndAtomics is required for GPU emulation and "
         "D3D12 parity, but unsupported by the selected device");
     return false;
+#endif
   }
   if (!device_properties.geometryShader) {
-    if (REXCVAR_GET(vulkan_require_geometry_shader)) {
+    if (REXCVAR_GET(vulkan_require_geometry_shader) && !REX_PLATFORM_ANDROID) {
       REXGPU_ERROR(
           "Vulkan geometryShader is required for GPU emulation "
           "(vulkan_require_geometry_shader=true), but unsupported by the "
@@ -1346,7 +1360,7 @@ bool VulkanCommandProcessor::SetupContext() {
         "fallback conversion/expansion paths will be used");
   }
   if (!device_properties.fillModeNonSolid) {
-    if (REXCVAR_GET(vulkan_require_fill_mode_non_solid)) {
+    if (REXCVAR_GET(vulkan_require_fill_mode_non_solid) && !REX_PLATFORM_ANDROID) {
       REXGPU_ERROR(
           "Vulkan fillModeNonSolid is required for GPU emulation "
           "(vulkan_require_fill_mode_non_solid=true), but unsupported by the "
@@ -2670,9 +2684,20 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
   gamma_ramp_pwl_current_frame_ = UINT32_MAX;
 }
 
+// Per-frame render-pass-break counter. On a tile-based GPU (Mali) each render
+// pass break forces a tile store + reload, so this is a key cost metric.
+static uint32_t g_frame_render_pass_breaks = 0;
+
 void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                        uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
+  if (REXCVAR_GET(vulkan_frame_stats)) {
+    static uint32_t frame_no = 0;
+    if ((frame_no++ % 60) == 0) {
+      REXGPU_INFO("Frame stats: render_pass_breaks/frame={}", g_frame_render_pass_breaks);
+    }
+  }
+  g_frame_render_pass_breaks = 0;
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
 
@@ -3744,6 +3769,7 @@ void VulkanCommandProcessor::EndRenderPass() {
   } else {
     deferred_command_buffer_.CmdVkEndRenderPass();
   }
+  ++g_frame_render_pass_breaks;
   current_render_pass_ = VK_NULL_HANDLE;
   current_framebuffer_ = nullptr;
   in_render_pass_ = false;

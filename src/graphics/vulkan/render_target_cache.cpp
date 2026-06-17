@@ -50,6 +50,22 @@ REXCVAR_DEFINE_BOOL(vulkan_direct_resolve_fast32, true, "GPU/Vulkan",
                     "direct_host_resolve)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+// EXPERIMENTAL (Mali/mobile perf): also take the fast direct-resolve path for
+// MULTISAMPLED 32bpp color resolves (1x2x and 4x copy shaders), not just
+// single-sampled. The direct compute shader + pipeline variants already handle
+// 2x/4x sample counts; this just relaxes the top-level gate so MSAA scene
+// resolves avoid the slow dump->EDRAM->copy round trip. Per-rectangle MSAA/format
+// checks still apply. Default off so the proven path is unchanged until tested.
+REXCVAR_DEFINE_BOOL(vulkan_mali_resolve_relax, false, "GPU/Vulkan",
+                    "Allow multisampled 32bpp resolves to use the fast direct path (experimental)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+// Diagnostics: periodically log resolve workload (attempts, direct successes,
+// fallbacks) so the per-frame resolve cost can be measured on-device.
+REXCVAR_DEFINE_BOOL(vulkan_resolve_stats, false, "GPU/Vulkan",
+                    "Periodically log direct-resolve vs fallback counts for perf analysis")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(vulkan_deferred_resolve_clears, true, "GPU/Vulkan",
                     "Defer resolve clears of host render targets and replay them inside the next "
                     "render pass binding the render target, instead of a dedicated render pass "
@@ -6553,7 +6569,16 @@ bool VulkanRenderTargetCache::TryResolveCopyDirectly(
   // Diagnostics for the first fallbacks to tell which gate rejects the
   // resolves of a particular game.
   static int direct_resolve_fallback_logs_remaining = 16;
+  // Periodic resolve-workload stats (enabled via vulkan_resolve_stats).
+  static uint64_t stat_attempts = 0, stat_fallbacks = 0;
+  ++stat_attempts;
   auto log_fallback = [&](const char* reason) {
+    ++stat_fallbacks;
+    if (REXCVAR_GET(vulkan_resolve_stats) && (stat_attempts % 300) == 0) {
+      REXGPU_INFO("Resolve stats: attempts={} direct={} fallback={} ({}% fast)", stat_attempts,
+                  stat_attempts - stat_fallbacks, stat_fallbacks,
+                  stat_attempts ? (100 * (stat_attempts - stat_fallbacks) / stat_attempts) : 0);
+    }
     if (direct_resolve_fallback_logs_remaining <= 0) {
       return;
     }
@@ -6586,15 +6611,28 @@ bool VulkanRenderTargetCache::TryResolveCopyDirectly(
   const bool is_depth_copy = resolve_info.IsCopyingDepth();
   const draw_util::ResolveEdramInfo& source_edram_info =
       is_depth_copy ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
-  if (copy_shader != draw_util::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA ||
-      draw_resolution_scaled || resolve_info.copy_dest_info.copy_dest_array != 0 ||
-      source_edram_info.msaa_samples != xenos::MsaaSamples::k1X) {
+  const bool resolve_relax = REXCVAR_GET(vulkan_mali_resolve_relax);
+  // Accept the 1x/2x fast copy shader always; the 4x fast copy shader only when
+  // the relax toggle is on. Both feed the same direct compute path.
+  const bool copy_shader_ok =
+      copy_shader == draw_util::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA ||
+      (resolve_relax && copy_shader == draw_util::ResolveCopyShaderIndex::kFast32bpp4xMSAA);
+  // Multisampled sources are gated off by default; the relax toggle lets them
+  // through to the per-rectangle MSAA handling below.
+  const bool msaa_ok =
+      source_edram_info.msaa_samples == xenos::MsaaSamples::k1X || resolve_relax;
+  if (!copy_shader_ok || draw_resolution_scaled ||
+      resolve_info.copy_dest_info.copy_dest_array != 0 || !msaa_ok) {
     log_fallback("narrow-case-gates");
     return false;
   }
-  if (is_depth_copy && !depth_unorm24_vulkan_format_supported()) {
-    // With a float32 host depth format the bits don't match the guest unorm24
-    // encoding directly.
+  // The direct depth shader re-quantizes via round(depth * 16777215) rather than
+  // bit-copying, so it is correct for a float32 host depth image as long as the
+  // guest format is unorm kD24S8 (enforced per-rectangle below; kD24FS8/float24
+  // is rejected there). So with the relax toggle we can take the fast direct
+  // depth path even without a native unorm24 host format, avoiding the slow
+  // dump->EDRAM->copy round trip for shadow/depth resolves every frame.
+  if (is_depth_copy && !depth_unorm24_vulkan_format_supported() && !resolve_relax) {
     log_fallback("depth-host-encoding");
     return false;
   }

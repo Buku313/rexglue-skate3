@@ -490,6 +490,25 @@ void XmaContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
 
   const auto cas_update = [&](size_t dword_idx, uint32_t mask, uint32_t value) {
     uint32_t* p = reinterpret_cast<uint32_t*>(context_ptr) + dword_idx;
+#if REX_PLATFORM_ANDROID
+    // NDK r27 libc++ does not provide std::atomic_ref; use the compiler atomic
+    // builtins (identical semantics) directly on the dword.
+    uint32_t old_be = __atomic_load_n(p, __ATOMIC_RELAXED);
+    while (true) {
+      const uint32_t old_host = rex::byte_swap(old_be);
+      const uint32_t new_host = (old_host & ~mask) | (value & mask);
+      const uint32_t new_be = rex::byte_swap(new_host);
+      if (new_be == old_be) {
+        return;
+      }
+      // release: decoded PCM written to the output ring must be visible
+      // before the write offset advances.
+      if (__atomic_compare_exchange_n(p, &old_be, new_be, /*weak=*/true,
+                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        return;
+      }
+    }
+#else
     std::atomic_ref<uint32_t> ref(*p);
     uint32_t old_be = ref.load(std::memory_order_relaxed);
     while (true) {
@@ -506,6 +525,7 @@ void XmaContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
         return;
       }
     }
+#endif
   };
 
   // DWORD 0: loop_count (bits 12-19), output_buffer_write_offset (27-31);
@@ -1077,8 +1097,11 @@ void XmaContext::DecodeOldFrame(XMA_CONTEXT_DATA* data) {
     BitStream stream(current_input_buffer, current_input_size * 8);
     stream.SetOffset(data->input_buffer_read_offset);
 
-    if (data->input_buffer_read_offset > current_input_size * 8) {
-      REXAPU_ERROR("XmaContext {} old: input offset {} exceeds buffer size {}", id(),
+    // offset == size*8 is end-of-buffer (no readable bits left), not an error —
+    // treat it the same as past-end: swap to the next input buffer. Demoted from
+    // ERROR to DEBUG since this is normal buffer exhaustion, not a fault.
+    if (data->input_buffer_read_offset >= current_input_size * 8) {
+      REXAPU_DEBUG("XmaContext {} old: input offset {} at/over buffer size {}; swapping", id(),
                    uint32_t(data->input_buffer_read_offset), current_input_size * 8);
       SwapInputBuffer(data);
       return;

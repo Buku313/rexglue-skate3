@@ -66,12 +66,16 @@ if(WIN32)
         window_win.cpp
         windowed_app_context_win.cpp
     )
-elseif(APPLE)
+elseif(APPLE OR ANDROID)
     set(REXUI_PLATFORM_SOURCES
         surface_sdl.cpp
         window_sdl.cpp
         windowed_app_context_sdl.cpp
     )
+    if(ANDROID)
+        # Android presents via VK_KHR_android_surface against the ANativeWindow.
+        list(APPEND REXUI_PLATFORM_SOURCES surface_android.cpp)
+    endif()
 else()
     set(REXUI_PLATFORM_SOURCES
         surface_gnulinux.cpp
@@ -152,7 +156,7 @@ if(WIN32)
         dxgi
         dxguid
     )
-elseif(APPLE)
+elseif(APPLE OR ANDROID)
     target_link_libraries(rexui PUBLIC SDL3::SDL3)
 else()
     find_package(PkgConfig REQUIRED)

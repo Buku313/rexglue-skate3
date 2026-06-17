@@ -13,6 +13,10 @@
 #include <rex/ui/windowed_app_context_sdl.h>
 
 #include <SDL3/SDL.h>
+#if REX_PLATFORM_ANDROID
+// Remaps main -> SDL_main; SDL's Android activity (JNI nativeRunMain) calls it.
+#include <SDL3/SDL_main.h>
+#endif
 
 int main(int argc, char** argv) {
   auto remaining = rex::cvar::Init(argc, argv);
