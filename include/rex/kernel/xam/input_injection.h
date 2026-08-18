@@ -18,5 +18,10 @@ void QueueSyntheticInput(uint16_t buttons, uint8_t left_trigger, uint8_t right_t
 void QueueSyntheticInputSequence(const SyntheticInputStep* steps, size_t step_count);
 void SetSyntheticAutoTap(uint16_t buttons, bool enabled);
 void ClearSyntheticInput();
+// Permanently hands input back to the physical controller for this process.
+// Unlike ClearSyntheticInput, a later boot-flow context update cannot re-arm
+// the dialog auto-tap after this has been called.
+void CompleteSyntheticBootAutomation();
+bool IsSyntheticBootAutomationComplete();
 
 }  // namespace rex::kernel::xam

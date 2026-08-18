@@ -35,9 +35,14 @@
 namespace rex::ui {
 namespace {
 
+#if REX_PLATFORM_ANDROID
+constexpr std::array<int32_t, 1> kResolutionScales = {1};
+constexpr std::array<const char*, 1> kResolutionLabels = {"288p Ultra"};
+#else
 constexpr std::array<int32_t, 3> kResolutionScales = {1, 2, 3};
 constexpr std::array<const char*, 3> kResolutionLabels = {"720p (1x)", "1440p (2x)",
                                                           "2160p (3x)"};
+#endif
 constexpr std::array<const char*, 2> kAspectRatioLabels = {"16:9", "21:9 (Experimental)"};
 constexpr std::array<double, 6> kFrameCapRates = {60.0, 90.0, 120.0, 144.0, 165.0, 240.0};
 constexpr std::array<const char*, 7> kFrameCapLabels = {"Unlimited", "60 FPS",  "90 FPS",
@@ -99,9 +104,15 @@ constexpr std::array<int32_t, 4> kStaticShadowResSizes = {1024, 2048, 4096,
 
 // Draw distance: one multiplier applied to both the world detail cull and
 // the character LOD switch ranges (paired hot cvars in the app layer).
+#if REX_PLATFORM_ANDROID
+constexpr std::array<const char*, 4> kDrawDistanceLabels = {
+    "Handheld Ultra", "Handheld Fast", "Original", "2x"};
+constexpr std::array<double, 4> kDrawDistanceScales = {0.5, 0.65, 1.0, 2.0};
+#else
 constexpr std::array<const char*, 4> kDrawDistanceLabels = {"Original", "2x",
-                                                           "3x", "5x"};
+                                                            "3x", "5x"};
 constexpr std::array<double, 4> kDrawDistanceScales = {1.0, 2.0, 3.0, 5.0};
+#endif
 
 // World streaming: pre-load radius in metres for neighbouring world cells
 // (0 = the game's own cell-boundary streaming).
@@ -1327,10 +1338,17 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
         RowSpec row;
         row.kind = RowSpec::kEnum;
         row.label = "Render Scale";
+#if REX_PLATFORM_ANDROID
+        row.desc =
+            "Internal 3D resolution. Ultra mode renders at 512 x 288 and scales "
+            "cleanly to the RG406V display, greatly reducing GPU work. Higher modes "
+            "cost substantially more and require Apply & Restart.";
+#else
         row.desc =
             "Internal 3D render resolution, as a multiple of the game's native 720p. "
             "The image is always displayed at your monitor's native resolution - "
             "higher settings supersample down to it.";
+#endif
         for (const char* label : kResolutionLabels) {
           row.options.push_back(label);
         }

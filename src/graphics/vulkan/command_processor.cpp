@@ -1244,10 +1244,19 @@ bool VulkanCommandProcessor::SetupContext() {
     return false;
   }
   if (!device_properties.vertexPipelineStoresAndAtomics) {
+#if REX_PLATFORM_ANDROID
+    // Mobile Mali parts may omit vertex-stage storage writes. The Android
+    // Skate 3 port replaces scene rendering with the native renderer, and the
+    // translator already has a compute-stage fallback for memory export.
+    REXGPU_WARN(
+        "Vulkan vertexPipelineStoresAndAtomics is unavailable; continuing "
+        "with the Android native-renderer compatibility path");
+#else
     REXGPU_ERROR(
         "Vulkan vertexPipelineStoresAndAtomics is required for GPU emulation and "
         "D3D12 parity, but unsupported by the selected device");
     return false;
+#endif
   }
   if (!device_properties.geometryShader) {
     if (REXCVAR_GET(vulkan_require_geometry_shader)) {

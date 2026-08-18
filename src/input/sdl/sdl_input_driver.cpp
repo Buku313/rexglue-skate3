@@ -57,6 +57,20 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
       // Match Xenia's SDL setup: keep SDL from calling timeBeginPeriod(1) and
       // weakening the process-wide NT timer resolution requested on startup.
       SDL_SetHintWithPriority(SDL_HINT_TIMER_RESOLUTION, "0", SDL_HINT_OVERRIDE);
+#if REX_PLATFORM_ANDROID
+      // Android may recreate/rotate the SDL surface while the Activity still
+      // owns input focus. SDL's cached keyboard-focus window can be null in
+      // that interval, causing SDL_SendJoystickButton to silently discard all
+      // button-down events. Activity dispatch remains the authority here.
+      SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1",
+                              SDL_HINT_OVERRIDE);
+      // Android's InputDevice backend already supplies the handheld controls
+      // (and Android-routed external pads). HIDAPI adds a second hot-plug scan
+      // to every SDL event pump; on the RG406V it consumed a measurable slice
+      // of an entire CPU core despite finding no additional controller.
+      SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI, "0",
+                              SDL_HINT_OVERRIDE);
+#endif
 
       // Initialize SDL events subsystem
       if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
@@ -448,6 +462,52 @@ std::unique_lock<std::mutex> SDLInputDriver::DrainAndLock() {
 }
 
 void SDLInputDriver::ProcessEventLocked(const SDL_Event& event) {
+  // SDL's Android backend reports the RG406V's built-in pad through the
+  // joystick layer. On this firmware it does not emit the derived gamepad
+  // events, despite SDLControllerManager accepting the Java key event. Apply
+  // SDL's own mapping here so the guest sees the same logical controls.
+  auto forward_joystick_binding = [this](SDL_JoystickID which,
+                                         SDL_GamepadBindingType input_type,
+                                         int input_index, int input_value) {
+    auto idx = GetControllerIndexFromInstanceID(which);
+    if (!idx) {
+      return;
+    }
+    SDL_Gamepad* gamepad = controllers_.at(*idx).sdl;
+    int binding_count = 0;
+    SDL_GamepadBinding** bindings = SDL_GetGamepadBindings(gamepad, &binding_count);
+    if (!bindings) {
+      return;
+    }
+    for (int i = 0; i < binding_count; ++i) {
+      const SDL_GamepadBinding& binding = *bindings[i];
+      if (binding.input_type != input_type ||
+          binding.output_type != SDL_GAMEPAD_BINDTYPE_BUTTON) {
+        continue;
+      }
+      bool matches = false;
+      bool down = false;
+      if (input_type == SDL_GAMEPAD_BINDTYPE_BUTTON) {
+        matches = binding.input.button == input_index;
+        down = input_value != 0;
+      } else if (input_type == SDL_GAMEPAD_BINDTYPE_HAT) {
+        matches = binding.input.hat.hat == input_index;
+        down = (input_value & binding.input.hat.hat_mask) ==
+               binding.input.hat.hat_mask;
+      }
+      if (matches) {
+        SDL_Event mapped{};
+        mapped.type = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN
+                           : SDL_EVENT_GAMEPAD_BUTTON_UP;
+        mapped.gbutton.which = which;
+        mapped.gbutton.button = binding.output.button;
+        mapped.gbutton.down = down;
+        OnControllerDeviceButtonChangedLocked(mapped);
+      }
+    }
+    SDL_free(bindings);
+  };
+
   switch (event.type) {
     case SDL_EVENT_GAMEPAD_ADDED:
       OnControllerDeviceAddedLocked(event);
@@ -461,6 +521,19 @@ void SDLInputDriver::ProcessEventLocked(const SDL_Event& event) {
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
       OnControllerDeviceButtonChangedLocked(event);
+      break;
+    case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+    case SDL_EVENT_JOYSTICK_BUTTON_UP:
+      REXLOG_INFO("SDL raw joystick button: instance={} button={} down={}",
+                  event.jbutton.which, event.jbutton.button, event.jbutton.down);
+      forward_joystick_binding(event.jbutton.which, SDL_GAMEPAD_BINDTYPE_BUTTON,
+                               event.jbutton.button, event.jbutton.down ? 1 : 0);
+      break;
+    case SDL_EVENT_JOYSTICK_HAT_MOTION:
+      REXLOG_INFO("SDL raw joystick hat: instance={} hat={} value=0x{:02X}",
+                  event.jhat.which, event.jhat.hat, event.jhat.value);
+      forward_joystick_binding(event.jhat.which, SDL_GAMEPAD_BINDTYPE_HAT,
+                               event.jhat.hat, event.jhat.value);
       break;
     default:
       break;
@@ -629,6 +702,9 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
   }
   controller.state.gamepad.buttons = xbuttons;
   controller.state_changed = true;
+  REXLOG_INFO("SDL HID bridge: instance={} sdl_button={} down={} xbuttons=0x{:04X}",
+              event.gbutton.which, event.gbutton.button, event.gbutton.down,
+              xbuttons);
 }
 
 std::optional<size_t> SDLInputDriver::GetControllerIndexFromInstanceID(SDL_JoystickID instance_id) {

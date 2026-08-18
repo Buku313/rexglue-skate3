@@ -13,11 +13,23 @@
 #include <rex/ui/windowed_app_context_sdl.h>
 
 #include <SDL3/SDL.h>
+#if REX_PLATFORM_ANDROID
+#include <SDL3/SDL_main.h>
+#endif
 
 int main(int argc, char** argv) {
   auto remaining = rex::cvar::Init(argc, argv);
   rex::cvar::ApplyEnvironment();
   rex::InitLoggingEarly();
+
+#if REX_PLATFORM_ANDROID
+  // SDL_Init(SDL_INIT_VIDEO) starts Android's platform plumbing before the
+  // input driver is constructed. Disable desktop-style HIDAPI discovery here
+  // so the handheld's Android InputDevice gamepad is the only scanner ever
+  // initialized; setting this later leaves HIDAPI_JoystickDetect in every
+  // event pump even though no HID controller is used.
+  SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI, "0", SDL_HINT_OVERRIDE);
+#endif
 
 #if REX_PLATFORM_MAC
   // Use native macOS fullscreen so the menu bar and app switching behave like

@@ -23,6 +23,8 @@
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/thread_state.h>
 
+#include <atomic>
+
 namespace rex::runtime {
 
 namespace {
@@ -35,8 +37,35 @@ FunctionDispatcher* GetBoundFunctionDispatcher() {
 }  // namespace
 
 static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* /*base*/) {
-  REX_FATAL("Call to invalid or unregistered function at guest address 0x{:08X}",
-            ctx.last_indirect_target);
+  auto* thread_state = ThreadState::Get();
+  const uint32_t thread_id = thread_state ? thread_state->thread_id() : 0;
+#if REX_PLATFORM_ANDROID
+  // Some retail Xbox 360 titles leave optional virtual callback slots null.
+  // Native PPC execution effectively has no useful work to perform for such a
+  // slot, while aborting the whole Android process here makes an otherwise
+  // recoverable content callback fatal. Keep non-null unknown targets fatal so
+  // missing recomp functions and corrupted vtables are still caught.
+  if (ctx.last_indirect_target == 0) {
+    static std::atomic<uint32_t> null_call_log_budget{8};
+    if (null_call_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+      REXLOG_WARN(
+          "Skipped null guest callback: guest_lr=0x{:08X} guest_tid=0x{:08X} "
+          "r3=0x{:08X}",
+          static_cast<uint32_t>(ctx.lr), thread_id,
+          static_cast<uint32_t>(ctx.r3.u64));
+    }
+    return;
+  }
+#endif
+  REX_FATAL(
+      "Call to invalid or unregistered function: target=0x{:08X} guest_lr=0x{:08X} "
+      "guest_sp=0x{:08X} guest_tid=0x{:08X} r3=0x{:08X} r4=0x{:08X} "
+      "r5=0x{:08X} r6=0x{:08X} r7=0x{:08X} r8=0x{:08X}",
+      ctx.last_indirect_target, static_cast<uint32_t>(ctx.lr),
+      static_cast<uint32_t>(ctx.r1.u64), thread_id,
+      static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+      static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
+      static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
 }
 
 PPCFunc* ResolveIndirectFunction(uint32_t guest_address) {

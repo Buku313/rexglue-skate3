@@ -13,6 +13,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 
 #include <signal.h>
 
+#include <algorithm>
 #include <atomic>
 #include <array>
 #include <cerrno>
@@ -28,7 +29,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #include <sys/types.h>
 #include <unistd.h>
 
-#if REX_PLATFORM_LINUX
+#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
 #endif
@@ -47,7 +48,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #include <rex/string/util.h>
 #endif
 
-#if REX_PLATFORM_LINUX
+#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
 // SIGEV_THREAD_ID in timer_create(...) is a Linux extension
 #define REX_HAS_SIGEV_THREAD_ID 1
 #ifdef __GLIBC__
@@ -176,6 +177,8 @@ uint32_t current_thread_system_id() {
   uint64_t thread_id;
   pthread_threadid_np(nullptr, &thread_id);
   return static_cast<uint32_t>(thread_id);
+#elif REX_PLATFORM_ANDROID
+  return static_cast<uint32_t>(gettid());
 #else
   return static_cast<uint32_t>(syscall(SYS_gettid));
 #endif
@@ -249,7 +252,7 @@ bool SetTlsValue(TlsHandle handle, uintptr_t value) {
 class PosixConditionBase {
  public:
   PosixConditionBase() {
-#if REX_PLATFORM_LINUX
+#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
     // Use robust mutexes so waits can recover if owner thread terminates.
     pthread_mutexattr_t attr;
     if (pthread_mutexattr_init(&attr) == 0) {
@@ -269,7 +272,7 @@ class PosixConditionBase {
   WaitResult Wait(std::chrono::milliseconds timeout) {
     bool executed;
     auto predicate = [this] { return this->signaled(); };
-#if REX_PLATFORM_LINUX
+#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
     auto native_mutex = static_cast<pthread_mutex_t*>(mutex_.native_handle());
     int lock_result = pthread_mutex_lock(native_mutex);
     if (lock_result == EOWNERDEAD) {
@@ -314,40 +317,38 @@ class PosixConditionBase {
                         ? std::chrono::steady_clock::time_point::max()
                         : start_time + timeout;
 
+    // POSIX has no direct WaitForMultipleObjects equivalent.  All condition
+    // types publish state changes through the shared epoch/CV below, allowing
+    // a multi-wait to sleep until any member changes instead of polling every
+    // millisecond.  Lock the member conditions in a stable address order so
+    // concurrent multi-waits cannot deadlock when passed different orders.
+    std::vector<PosixConditionBase*> lock_order = handles;
+    std::sort(lock_order.begin(), lock_order.end(), std::less<PosixConditionBase*>());
+    lock_order.erase(std::unique(lock_order.begin(), lock_order.end()), lock_order.end());
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(lock_order.size());
     while (true) {
+      const uint64_t observed_epoch = multi_wait_epoch_.load(std::memory_order_acquire);
       size_t first_signaled = std::numeric_limits<size_t>::max();
       bool condition_met = false;
-      bool all_locked = true;
 
-      std::vector<std::unique_lock<std::mutex>> locks;
-      locks.reserve(handles.size());
+      locks.clear();
 
-      for (size_t i = 0; i < handles.size(); ++i) {
-#if REX_PLATFORM_LINUX
-        auto native_mutex = static_cast<pthread_mutex_t*>(handles[i]->mutex_.native_handle());
-        int result = pthread_mutex_trylock(native_mutex);
+      for (PosixConditionBase* handle : lock_order) {
+#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
+        auto native_mutex = static_cast<pthread_mutex_t*>(handle->mutex_.native_handle());
+        int result = pthread_mutex_lock(native_mutex);
         if (result == 0 || result == EOWNERDEAD) {
           if (result == EOWNERDEAD) {
             pthread_mutex_consistent(native_mutex);
           }
-          locks.emplace_back(handles[i]->mutex_, std::adopt_lock);
+          locks.emplace_back(handle->mutex_, std::adopt_lock);
         } else {
-          all_locked = false;
-          break;
+          return std::make_pair<WaitResult, size_t>(WaitResult::kFailed, 0);
         }
 #else
-        locks.emplace_back(handles[i]->mutex_, std::try_to_lock);
-        if (!locks.back().owns_lock()) {
-          all_locked = false;
-          break;
-        }
+        locks.emplace_back(handle->mutex_);
 #endif
-      }
-
-      if (!all_locked) {
-        locks.clear();
-        std::this_thread::yield();
-        continue;
       }
 
       if (wait_all) {
@@ -390,12 +391,17 @@ class PosixConditionBase {
         return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
       }
 
-      if (timeout == std::chrono::milliseconds::max()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      } else {
-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now);
-        auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
-        std::this_thread::sleep_for(sleep_time);
+      std::unique_lock<std::mutex> wait_lock(multi_wait_mutex_);
+      const auto changed = [observed_epoch] {
+        return multi_wait_epoch_.load(std::memory_order_acquire) != observed_epoch;
+      };
+      if (changed()) {
+        continue;
+      }
+      if (end_time == std::chrono::steady_clock::time_point::max()) {
+        multi_wait_cond_.wait(wait_lock, changed);
+      } else if (!multi_wait_cond_.wait_until(wait_lock, end_time, changed)) {
+        return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
       }
     }
   }
@@ -405,10 +411,20 @@ class PosixConditionBase {
   }
 
  protected:
+  static void NotifyMultiWaiters() {
+    multi_wait_epoch_.fetch_add(1, std::memory_order_release);
+    multi_wait_cond_.notify_all();
+  }
+
   inline virtual bool signaled() const = 0;
   inline virtual void post_execution() = 0;
   std::condition_variable cond_;
   std::mutex mutex_;
+
+ private:
+  inline static std::atomic<uint64_t> multi_wait_epoch_{0};
+  inline static std::condition_variable multi_wait_cond_;
+  inline static std::mutex multi_wait_mutex_;
 };
 
 // There really is no native POSIX handle for a single wait/signal construct
@@ -426,9 +442,12 @@ class PosixCondition<Event> : public PosixConditionBase {
   virtual ~PosixCondition() = default;
 
   bool Signal() override {
-    auto lock = std::unique_lock<std::mutex>(mutex_);
-    signal_ = true;
-    cond_.notify_all();
+    {
+      auto lock = std::unique_lock<std::mutex>(mutex_);
+      signal_ = true;
+      cond_.notify_all();
+    }
+    NotifyMultiWaiters();
     return true;
   }
 
@@ -457,15 +476,18 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
   bool Signal() override { return Release(1, nullptr); }
 
   bool Release(uint32_t release_count, int* out_previous_count) {
-    auto lock = std::unique_lock<std::mutex>(mutex_);
-    if (release_count > maximum_count_ - count_) {
-      return false;
+    {
+      auto lock = std::unique_lock<std::mutex>(mutex_);
+      if (release_count > maximum_count_ - count_) {
+        return false;
+      }
+      if (out_previous_count) {
+        *out_previous_count = count_;
+      }
+      count_ += release_count;
+      cond_.notify_all();
     }
-    if (out_previous_count) {
-      *out_previous_count = count_;
-    }
-    count_ += release_count;
-    cond_.notify_all();
+    NotifyMultiWaiters();
     return true;
   }
 
@@ -492,16 +514,23 @@ class PosixCondition<Mutant> : public PosixConditionBase {
   bool Signal() override { return Release(); }
 
   bool Release() {
-    if (owner_ == std::this_thread::get_id() && count_ > 0) {
+    bool became_available = false;
+    {
       auto lock = std::unique_lock<std::mutex>(mutex_);
+      if (owner_ != std::this_thread::get_id() || count_ == 0) {
+        return false;
+      }
       --count_;
       // Free to be acquired by another thread
       if (count_ == 0) {
         cond_.notify_all();
+        became_available = true;
       }
-      return true;
     }
-    return false;
+    if (became_available) {
+      NotifyMultiWaiters();
+    }
+    return true;
   }
 
   void* native_handle() const override { return const_cast<std::mutex&>(mutex_).native_handle(); }
@@ -527,9 +556,12 @@ class PosixCondition<Timer> : public PosixConditionBase {
   virtual ~PosixCondition() { Cancel(); }
 
   bool Signal() override {
-    std::lock_guard<std::mutex> lock(mutex_);
-    signal_ = true;
-    cond_.notify_all();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      signal_ = true;
+      cond_.notify_all();
+    }
+    NotifyMultiWaiters();
     return true;
   }
 
@@ -945,6 +977,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
       signaled_ = true;
       cond_.notify_all();
     }
+    NotifyMultiWaiters();
     if (is_current_thread) {
       pthread_exit(reinterpret_cast<void*>(exit_code));
     } else {
@@ -1022,7 +1055,15 @@ bool DispatchCurrentThreadUserCallback() {
 
 namespace {
 
+#if REX_PLATFORM_ANDROID
+// Multi-waits wake immediately through PosixConditionBase's shared notifier.
+// This slice only bounds delivery latency for callbacks that arrive through a
+// signal rather than a waited handle; 1 ms made idle audio waits consume most
+// of a CPU core on handheld SoCs.
+constexpr auto kAlertablePollSlice = std::chrono::milliseconds(8);
+#else
 constexpr auto kAlertablePollSlice = std::chrono::milliseconds(1);
+#endif
 
 class ScopedAlertableState {
  public:
@@ -1395,6 +1436,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
     thread->handle_.signaled_ = true;
     thread->handle_.cond_.notify_all();
   }
+  thread->handle_.NotifyMultiWaiters();
 
   current_thread_ = nullptr;
   current_thread_condition_ = nullptr;

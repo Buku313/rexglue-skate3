@@ -45,6 +45,8 @@ namespace {
 constexpr size_t kMaxSyntheticInputSteps = 16;
 
 std::atomic<bool> g_synthetic_input_active{false};
+std::atomic<bool> g_synthetic_boot_automation_complete{false};
+std::array<std::atomic<uint16_t>, 4> g_last_logged_buttons{};
 std::mutex g_synthetic_input_mutex;
 std::array<SyntheticInputStep, kMaxSyntheticInputSteps> g_synthetic_input_steps{};
 size_t g_synthetic_input_step_count = 0;
@@ -152,6 +154,9 @@ void QueueSyntheticInputSequence(const SyntheticInputStep* steps, size_t step_co
 
 void SetSyntheticAutoTap(uint16_t buttons, bool enabled) {
   std::lock_guard lock(g_synthetic_input_mutex);
+  if (enabled && g_synthetic_boot_automation_complete.load(std::memory_order_relaxed)) {
+    return;
+  }
   g_synthetic_auto_tap_buttons = buttons;
   g_synthetic_auto_tap_enabled = enabled && buttons != 0;
 }
@@ -164,6 +169,15 @@ void ClearSyntheticInput() {
   g_synthetic_auto_tap_buttons = 0;
   g_synthetic_auto_tap_enabled = false;
   g_synthetic_input_active.store(false, std::memory_order_relaxed);
+}
+
+void CompleteSyntheticBootAutomation() {
+  g_synthetic_boot_automation_complete.store(true, std::memory_order_relaxed);
+  ClearSyntheticInput();
+}
+
+bool IsSyntheticBootAutomationComplete() {
+  return g_synthetic_boot_automation_complete.load(std::memory_order_relaxed);
 }
 
 rex::input::InputSystem* input_system() {
@@ -247,6 +261,16 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> i
   const u32 result = is->GetState(actual_user_index, input_state);
   if (result == X_ERROR_SUCCESS) {
     ApplySyntheticInput(input_state);
+    if (input_state && actual_user_index < g_last_logged_buttons.size()) {
+      const uint16_t buttons = static_cast<uint16_t>(input_state->gamepad.buttons);
+      const uint16_t previous =
+          g_last_logged_buttons[actual_user_index].exchange(buttons, std::memory_order_relaxed);
+      if (buttons != previous) {
+        REXKRNL_INFO("XAM input bridge edge: user={} buttons=0x{:04X} packet={}",
+                     actual_user_index, buttons,
+                     static_cast<uint32_t>(input_state->packet_number));
+      }
+    }
   }
   return result;
 }

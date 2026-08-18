@@ -53,7 +53,6 @@ elseif(UNIX)
         dynlib_posix.cpp
         exception_handler_posix.cpp
         filesystem_posix.cpp
-        fiber_posix.cpp
         mapped_memory_posix.cpp
         math_gcc.cpp
         memory_posix.cpp
@@ -63,6 +62,12 @@ elseif(UNIX)
         system_posix.cpp
         threading_posix.cpp
     )
+    if(ANDROID)
+        target_sources(rexcore PRIVATE fiber_android.cpp main_android.cpp filesystem_android.cpp)
+        target_compile_definitions(rexcore PRIVATE _LIBCPP_ENABLE_EXPERIMENTAL)
+    else()
+        target_sources(rexcore PRIVATE fiber_posix.cpp)
+    endif()
 endif()
 
 target_include_directories(rexcore PUBLIC
@@ -77,8 +82,12 @@ target_include_directories(rexcore PRIVATE
 )
 
 if(UNIX)
-    target_link_libraries(rexcore PRIVATE pthread dl)
-    if(NOT APPLE)
+    if(ANDROID)
+        target_link_libraries(rexcore PRIVATE dl android log)
+    else()
+        target_link_libraries(rexcore PRIVATE pthread dl)
+    endif()
+    if(NOT APPLE AND NOT ANDROID)
         target_link_libraries(rexcore PRIVATE rt)
     endif()
 elseif(WIN32)

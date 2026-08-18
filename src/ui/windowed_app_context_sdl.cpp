@@ -39,6 +39,17 @@ int SDLWindowedAppContext::RunMainLoop() {
   }
 
   SDL_Event event;
+#if REX_PLATFORM_ANDROID
+  // SDL's Android joystick backend is updated while pumping the event loop.
+  // Keep that update at a deliberate 125 Hz instead of relying on an internal
+  // poll-sentinel wake cycle (which made this otherwise-idle thread spin at a
+  // full core), while retaining sub-frame controller latency.
+  while (!HasQuitFromUIThread()) {
+    if (SDL_WaitEventTimeout(&event, 8)) {
+      DispatchEvent(event);
+    }
+  }
+#else
   while (!HasQuitFromUIThread() && SDL_WaitEvent(&event)) {
     DispatchEvent(event);
   }
@@ -47,6 +58,7 @@ int SDLWindowedAppContext::RunMainLoop() {
     REXLOG_WARN("SDL event loop exited unexpectedly: {}", SDL_GetError());
     QuitFromUIThread();
   }
+#endif
   return EXIT_SUCCESS;
 }
 

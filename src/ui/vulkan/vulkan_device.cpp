@@ -36,7 +36,7 @@ REXCVAR_DEFINE_BOOL(vulkan_require_vertex_pipeline_stores_and_atomics, true, "UI
                     "required for Vulkan GPU emulation")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(vulkan_require_geometry_shader,
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
                     false,
 #else
                     true,
@@ -45,7 +45,13 @@ REXCVAR_DEFINE_BOOL(vulkan_require_geometry_shader,
                     "Require geometryShader support for Vulkan GPU emulation (disable to allow "
                     "fallback primitive emulation paths)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(vulkan_require_fill_mode_non_solid, true, "UI/Vulkan",
+REXCVAR_DEFINE_BOOL(vulkan_require_fill_mode_non_solid,
+#if REX_PLATFORM_ANDROID
+                    false,
+#else
+                    true,
+#endif
+                    "UI/Vulkan",
                     "Require fillModeNonSolid support for Vulkan GPU emulation (disable to "
                     "allow fallback to solid fill for line/point polygon modes)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -126,11 +132,22 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       return nullptr;
     }
     if (!supported_features.vertexPipelineStoresAndAtomics) {
+#if REX_PLATFORM_ANDROID
+      // The Mali-G57 doesn't expose this feature. Skate 3's Android build
+      // boots through the native scene renderer, which doesn't require
+      // vertex-stage storage writes; keep the emulated fallback available
+      // without enabling the unsupported feature below.
+      REXLOG_WARN(
+          "Vulkan device '{}' lacks vertexPipelineStoresAndAtomics; continuing "
+          "with the Android native-renderer compatibility path",
+          properties.deviceName);
+#else
       REXLOG_WARN(
           "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, which "
           "is required for Vulkan GPU emulation parity",
           properties.deviceName);
       return nullptr;
+#endif
     }
     if (REXCVAR_GET(vulkan_require_geometry_shader) && !supported_features.geometryShader) {
       REXLOG_WARN(
@@ -656,7 +673,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     XE_UI_VULKAN_FEATURE(fillModeNonSolid)
     XE_UI_VULKAN_FEATURE(samplerAnisotropy)
     XE_UI_VULKAN_FEATURE(occlusionQueryPrecise)
-    XE_UI_VULKAN_FEATURE(vertexPipelineStoresAndAtomics)
+    if (supported_features.vertexPipelineStoresAndAtomics) {
+      XE_UI_VULKAN_FEATURE(vertexPipelineStoresAndAtomics)
+    }
     XE_UI_VULKAN_FEATURE(fragmentStoresAndAtomics)
     XE_UI_VULKAN_FEATURE(shaderClipDistance)
     XE_UI_VULKAN_FEATURE(shaderCullDistance)

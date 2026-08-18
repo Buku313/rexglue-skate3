@@ -42,8 +42,10 @@
 #include <rex/ui/keybinds.h>
 #include <rex/version.h>
 
-#if REX_PLATFORM_LINUX
+#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
 #include <gnu/libc-version.h>
+#endif
+#if REX_PLATFORM_LINUX
 #include <sys/utsname.h>
 #endif
 
@@ -162,7 +164,11 @@ void LogLinuxRuntimeDiagnostics() {
   if (uname(&uts) == 0) {
     REXLOG_INFO("  Kernel: {} {} {}", uts.sysname, uts.release, uts.machine);
   }
+#if !REX_PLATFORM_ANDROID
   REXLOG_INFO("  glibc: {}", gnu_get_libc_version());
+#else
+  REXLOG_INFO("  libc: Android bionic");
+#endif
 
 #if defined(__clang__)
   REXLOG_INFO("  Compiler: clang {}", __clang_version__);
@@ -314,7 +320,14 @@ bool ReXApp::OnInitialize() {
 bool ReXApp::SetupEnvironment() {
   // App root, not executable folder: inside a macOS .app bundle the config
   // and logs stay next to the bundle, where users can find them.
+#if REX_PLATFORM_ANDROID
+  // /proc/self/exe is /system/bin/app_process64 on Android, which is
+  // read-only and not the application's root. The activity supplies
+  // XDG_DATA_HOME as its private files directory before SDL_main starts.
+  auto exe_dir = rex::filesystem::GetUserFolder();
+#else
   auto exe_dir = rex::filesystem::GetAppRootFolder();
+#endif
   auto config_path = exe_dir / (std::string(GetName()) + ".toml");
 
   // Load config before resolving cvar-backed paths such as game_data_root.
