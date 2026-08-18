@@ -62,7 +62,7 @@ constexpr std::array<std::string_view, 7> kCoreSimpleSettingsCvars = {
 // Optional cvars persisted when the host defines them (HasCvar-gated: app
 // cvars like the native-renderer knobs don't exist in every embedder, and
 // backend/platform cvars don't exist in every build).
-constexpr std::array<std::string_view, 25> kOptionalSimpleSettingsCvars = {
+constexpr std::array<std::string_view, 26> kOptionalSimpleSettingsCvars = {
     "skate3_native_render_scene",
     "skate3_native_render_scene_msaa",
     "skate3_native_render_scene_shadows",
@@ -87,6 +87,7 @@ constexpr std::array<std::string_view, 25> kOptionalSimpleSettingsCvars = {
     "audio_mute",
     "audio_device_sample_frames",
     "user_language",
+    "skate3_penguin_mod",
     "skate3_android_quality_profile"};
 
 // MSAA sample counts for the native scene renderer.
@@ -163,11 +164,12 @@ struct CategoryInfo {
   const char* name;
   const char* desc;
 };
-constexpr std::array<CategoryInfo, 5> kCategories = {{
+constexpr std::array<CategoryInfo, 6> kCategories = {{
     {"Video", "Display, resolution, framerate and renderer quality settings."},
     {"Controls", "Controller, mouse and keyboard input settings."},
     {"Audio", "Sound output settings."},
     {"Profile", "Local player profile and sign-in."},
+    {"Mods", "Optional characters and gameplay modifications."},
     {"System", "Game language, pending changes and closing the settings."},
 }};
 
@@ -1080,6 +1082,8 @@ void SimpleSettingsDialog::LoadSettingsFromCvars() {
   fps_counter_ = HasCvar("show_fps_counter") && rex::cvar::Query<bool>("show_fps_counter");
   audio_mute_ = HasCvar("audio_mute") && rex::cvar::Query<bool>("audio_mute");
   rumble_ = HasCvar("hid_rumble_enabled") && rex::cvar::Query<bool>("hid_rumble_enabled");
+  penguin_mod_ = HasCvar("skate3_penguin_mod") &&
+                 rex::cvar::Query<bool>("skate3_penguin_mod");
   mnk_sensitivity_ = HasCvar("mnk_sensitivity")
                          ? float(std::clamp(rex::cvar::Query<double>("mnk_sensitivity"), 0.1, 5.0))
                          : 1.0f;
@@ -2085,7 +2089,32 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
       }
       break;
     }
-    case 4: {  // System
+    case 4: {  // Mods
+      if (HasCvar("skate3_penguin_mod")) {
+        RowSpec row;
+        row.kind = RowSpec::kEnum;
+        row.label = "Playable Character";
+        row.desc =
+            "Switch live between the original create-a-skater and the optional "
+            "Seiyu Paradise Penguin Mod. Seiyu requires base.obj and "
+            "texture_diffuse.png to be installed from the Android launcher. "
+            "Applies immediately.";
+        row.options = {"Original Skater", "Seiyu Paradise Penguin"};
+        row.flag = &penguin_mod_;
+        row.on_enum_change = [this](int value) {
+          SetBoolCvar("skate3_penguin_mod", value != 0);
+          SaveSimpleSettingsConfig(config_path_);
+        };
+        row.reset = [this] {
+          penguin_mod_ = CvarDefaultBool("skate3_penguin_mod", false);
+          SetBoolCvar("skate3_penguin_mod", penguin_mod_);
+          SaveSimpleSettingsConfig(config_path_);
+        };
+        rows.push_back(std::move(row));
+      }
+      break;
+    }
+    case 5: {  // System
       if (HasCvar("user_language")) {
         RowSpec row;
         row.kind = RowSpec::kEnum;
