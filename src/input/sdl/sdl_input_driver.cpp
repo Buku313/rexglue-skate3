@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <filesystem>
 
 #include <rex/assert.h>
@@ -22,12 +23,121 @@
 #include <rex/logging.h>
 #include <rex/ui/virtual_key.h>
 
+#if REX_PLATFORM_ANDROID
+#include <jni.h>
+
+namespace {
+struct AndroidTouchGamepadState {
+  bool connected = false;
+  uint16_t buttons = 0;
+  float left_x = 0.0f;
+  float left_y = 0.0f;
+  float right_x = 0.0f;
+  float right_y = 0.0f;
+  float left_trigger = 0.0f;
+  float right_trigger = 0.0f;
+  uint64_t serial = 0;
+};
+
+std::mutex android_touch_gamepad_mutex;
+AndroidTouchGamepadState android_touch_gamepad;
+
+float ClampTouchAxis(float value) { return std::clamp(value, -1.0f, 1.0f); }
+float ClampTouchTrigger(float value) { return std::clamp(value, 0.0f, 1.0f); }
+
+AndroidTouchGamepadState GetAndroidTouchGamepadState() {
+  std::lock_guard<std::mutex> guard(android_touch_gamepad_mutex);
+  return android_touch_gamepad;
+}
+}  // namespace
+
+extern "C" void REX_AndroidSetTouchGamepadState(
+    int buttons, float left_x, float left_y, float right_x, float right_y,
+    float left_trigger, float right_trigger) {
+  std::lock_guard<std::mutex> guard(android_touch_gamepad_mutex);
+  AndroidTouchGamepadState next;
+  next.connected = buttons >= 0;
+  next.buttons = next.connected ? static_cast<uint16_t>(buttons) : 0;
+  next.left_x = ClampTouchAxis(left_x);
+  next.left_y = ClampTouchAxis(left_y);
+  next.right_x = ClampTouchAxis(right_x);
+  next.right_y = ClampTouchAxis(right_y);
+  next.left_trigger = ClampTouchTrigger(left_trigger);
+  next.right_trigger = ClampTouchTrigger(right_trigger);
+  const bool changed = next.connected != android_touch_gamepad.connected ||
+      next.buttons != android_touch_gamepad.buttons ||
+      next.left_x != android_touch_gamepad.left_x ||
+      next.left_y != android_touch_gamepad.left_y ||
+      next.right_x != android_touch_gamepad.right_x ||
+      next.right_y != android_touch_gamepad.right_y ||
+      next.left_trigger != android_touch_gamepad.left_trigger ||
+      next.right_trigger != android_touch_gamepad.right_trigger;
+  next.serial = android_touch_gamepad.serial + (changed ? 1 : 0);
+  android_touch_gamepad = next;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_chat_buku_skate3_TouchControllerBridge_setState(
+    JNIEnv*, jclass, jint buttons, jfloat left_x, jfloat left_y,
+    jfloat right_x, jfloat right_y, jfloat left_trigger, jfloat right_trigger) {
+  REX_AndroidSetTouchGamepadState(buttons, left_x, left_y, right_x, right_y,
+                                  left_trigger, right_trigger);
+}
+#endif
+
 REXCVAR_DEFINE_STRING(hid_mappings_file, "gamecontrollerdb.txt", "Input",
                       "Path to SDL gamecontroller mappings file");
 REXCVAR_DEFINE_UINT32(hid_sdl_rumble_duration_ms, 100, "Input",
                       "SDL rumble pulse duration for nonzero XInput vibration");
 
 namespace rex::input::sdl {
+
+#if REX_PLATFORM_ANDROID
+namespace {
+int16_t TouchAxis(float value) {
+  return static_cast<int16_t>(std::lround(value * 32767.0f));
+}
+
+uint8_t TouchTrigger(float value) {
+  return static_cast<uint8_t>(std::lround(value * 255.0f));
+}
+
+int16_t StrongerAxis(int16_t physical, int16_t touch) {
+  return std::abs(static_cast<int32_t>(touch)) >
+                 std::abs(static_cast<int32_t>(physical))
+             ? touch
+             : physical;
+}
+
+void MergeTouchGamepad(X_INPUT_GAMEPAD& pad,
+                       const AndroidTouchGamepadState& touch) {
+  pad.buttons = static_cast<uint16_t>(pad.buttons) | touch.buttons;
+  pad.left_trigger = std::max(pad.left_trigger, TouchTrigger(touch.left_trigger));
+  pad.right_trigger = std::max(pad.right_trigger, TouchTrigger(touch.right_trigger));
+  pad.thumb_lx = StrongerAxis(static_cast<int16_t>(pad.thumb_lx),
+                             TouchAxis(touch.left_x));
+  pad.thumb_ly = StrongerAxis(static_cast<int16_t>(pad.thumb_ly),
+                             TouchAxis(touch.left_y));
+  pad.thumb_rx = StrongerAxis(static_cast<int16_t>(pad.thumb_rx),
+                             TouchAxis(touch.right_x));
+  pad.thumb_ry = StrongerAxis(static_cast<int16_t>(pad.thumb_ry),
+                             TouchAxis(touch.right_y));
+}
+
+void FillTouchCapabilities(X_INPUT_CAPABILITIES& caps) {
+  std::memset(&caps, 0, sizeof(caps));
+  caps.type = 0x01;
+  caps.sub_type = 0x01;
+  caps.gamepad.buttons = 0xF3FF;
+  caps.gamepad.left_trigger = 0xFF;
+  caps.gamepad.right_trigger = 0xFF;
+  caps.gamepad.thumb_lx = static_cast<int16_t>(0xFFFFu);
+  caps.gamepad.thumb_ly = static_cast<int16_t>(0xFFFFu);
+  caps.gamepad.thumb_rx = static_cast<int16_t>(0xFFFFu);
+  caps.gamepad.thumb_ry = static_cast<int16_t>(0xFFFFu);
+}
+}  // namespace
+#endif
 
 SDLInputDriver::SDLInputDriver(rex::ui::Window* window, size_t window_z_order)
     : InputDriver(window, window_z_order),
@@ -180,8 +290,20 @@ X_RESULT SDLInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
   auto guard = DrainAndLock();
 
   auto controller = GetControllerState(user_index);
+#if REX_PLATFORM_ANDROID
+  const auto touch = GetAndroidTouchGamepadState();
+  const bool touch_connected = user_index == 0 && touch.connected;
+#else
+  const bool touch_connected = false;
+#endif
   if (!controller) {
-    return X_ERROR_DEVICE_NOT_CONNECTED;
+    if (!touch_connected) {
+      return X_ERROR_DEVICE_NOT_CONNECTED;
+    }
+#if REX_PLATFORM_ANDROID
+    FillTouchCapabilities(*out_caps);
+    return X_ERROR_SUCCESS;
+#endif
   }
 
   // Unfortunately drivers can't present all information immediately (e.g.
@@ -208,19 +330,41 @@ X_RESULT SDLInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
   auto guard = DrainAndLock();
 
   auto controller = GetControllerState(user_index);
-  if (!controller) {
+#if REX_PLATFORM_ANDROID
+  const auto touch = GetAndroidTouchGamepadState();
+  const bool touch_connected = user_index == 0 && touch.connected;
+#else
+  const bool touch_connected = false;
+#endif
+  if (!controller && !touch_connected) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
   // Make sure packet_number is only incremented by 1, even if there have been
   // multiple updates between GetState calls. Also track `is_active` to
   // increment the packet number if it changed.
-  if ((is_active != controller->is_active) || (is_active && controller->state_changed)) {
-    controller->state.packet_number++;
-    controller->is_active = is_active;
-    controller->state_changed = false;
+  std::memset(out_state, 0, sizeof(*out_state));
+  if (controller) {
+    if ((is_active != controller->is_active) || (is_active && controller->state_changed)) {
+      controller->state.packet_number++;
+      controller->is_active = is_active;
+      controller->state_changed = false;
+    }
+    std::memcpy(out_state, &controller->state, sizeof(*out_state));
   }
-  std::memcpy(out_state, &controller->state, sizeof(*out_state));
+#if REX_PLATFORM_ANDROID
+  if (touch_connected) {
+    if (touch.serial != touch_serial_) {
+      touch_serial_ = touch.serial;
+      ++touch_packet_offset_;
+    }
+    out_state->packet_number =
+        static_cast<uint32_t>(out_state->packet_number) + touch_packet_offset_;
+    if (is_active) {
+      MergeTouchGamepad(out_state->gamepad, touch);
+    }
+  }
+#endif
   if (!is_active) {
     // Simulate an "untouched" controller. When we become active again the
     // pressed buttons aren't lost and will be visible again.
@@ -240,12 +384,26 @@ X_RESULT SDLInputDriver::GetStateUi(uint32_t user_index, X_INPUT_STATE* out_stat
   auto guard = DrainAndLock();
 
   auto controller = GetControllerState(user_index);
-  if (!controller) {
+#if REX_PLATFORM_ANDROID
+  const auto touch = GetAndroidTouchGamepadState();
+  const bool touch_connected = user_index == 0 && touch.connected;
+#else
+  const bool touch_connected = false;
+#endif
+  if (!controller && !touch_connected) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
   // Raw state, no is_active gating, and no packet/state_changed bookkeeping -
   // that belongs to the guest-facing GetState path.
-  std::memcpy(out_state, &controller->state, sizeof(*out_state));
+  std::memset(out_state, 0, sizeof(*out_state));
+  if (controller) {
+    std::memcpy(out_state, &controller->state, sizeof(*out_state));
+  }
+#if REX_PLATFORM_ANDROID
+  if (touch_connected) {
+    MergeTouchGamepad(out_state->gamepad, touch);
+  }
+#endif
   return X_ERROR_SUCCESS;
 }
 
@@ -260,8 +418,17 @@ X_RESULT SDLInputDriver::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibrat
   auto guard = DrainAndLock();
 
   auto controller = GetControllerState(user_index);
-  if (!controller) {
+#if REX_PLATFORM_ANDROID
+  const auto touch = GetAndroidTouchGamepadState();
+  const bool touch_connected = user_index == 0 && touch.connected;
+#else
+  const bool touch_connected = false;
+#endif
+  if (!controller && !touch_connected) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  if (!controller) {
+    return X_ERROR_SUCCESS;
   }
 
   const bool has_rumble = vibration->left_motor_speed || vibration->right_motor_speed;
@@ -344,7 +511,13 @@ X_RESULT SDLInputDriver::GetKeystroke(uint32_t users, uint32_t flags,
   for (uint32_t user_index = (user_any ? 0 : users);
        user_index < (user_any ? HID_SDL_USER_COUNT : users + 1); user_index++) {
     auto controller = GetControllerState(user_index);
-    if (!controller) {
+#if REX_PLATFORM_ANDROID
+    const auto touch = GetAndroidTouchGamepadState();
+    const bool touch_connected = user_index == 0 && touch.connected;
+#else
+    const bool touch_connected = false;
+#endif
+    if (!controller && !touch_connected) {
       if (user_any) {
         continue;
       } else {
@@ -355,9 +528,18 @@ X_RESULT SDLInputDriver::GetKeystroke(uint32_t users, uint32_t flags,
     // If input is not active (e.g. due to a dialog overlay), force buttons to
     // "unpressed". The algorithm will automatically send UP events when
     // `is_active()` goes low and DOWN events when it goes high again.
+    X_INPUT_GAMEPAD current_gamepad{};
+    if (controller) {
+      current_gamepad = controller->state.gamepad;
+    }
+#if REX_PLATFORM_ANDROID
+    if (touch_connected) {
+      MergeTouchGamepad(current_gamepad, touch);
+    }
+#endif
     const uint64_t curr_butts =
         is_active
-            ? (controller->state.gamepad.buttons | AnalogToKeyfield(controller->state.gamepad))
+            ? (current_gamepad.buttons | AnalogToKeyfield(current_gamepad))
             : uint64_t(0);
     KeystrokeState& last = keystroke_states_.at(user_index);
 

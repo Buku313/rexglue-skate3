@@ -99,6 +99,8 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   std::mutex event_queue_mutex_;
   std::vector<SDL_Event> pending_events_;
   std::array<KeystrokeState, HID_SDL_USER_COUNT> keystroke_states_;
+  uint64_t touch_serial_ = 0;
+  uint32_t touch_packet_offset_ = 1;
 };
 
 }  // namespace rex::input::sdl
