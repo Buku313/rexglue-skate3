@@ -99,6 +99,7 @@ class SimpleSettingsDialog final : public ImGuiDialog {
   int graphics_api_index_ = 0;
   int device_index_ = 0;
   int resolution_scale_index_ = 0;
+  int android_quality_profile_index_ = 0;
   int frame_cap_index_ = 0;
   int aspect_ratio_index_ = 0;
   int msaa_index_ = 2;

@@ -37,7 +37,10 @@ namespace {
 
 #if REX_PLATFORM_ANDROID
 constexpr std::array<int32_t, 1> kResolutionScales = {1};
-constexpr std::array<const char*, 1> kResolutionLabels = {"288p Ultra"};
+constexpr std::array<const char*, 2> kAndroidQualityProfileLabels = {
+    "RG406V / Performance", "High-End / Quality"};
+constexpr std::array<const char*, 2> kAndroidSceneResolutionLabels = {
+    "512 x 288", "1280 x 720"};
 #else
 constexpr std::array<int32_t, 3> kResolutionScales = {1, 2, 3};
 constexpr std::array<const char*, 3> kResolutionLabels = {"720p (1x)", "1440p (2x)",
@@ -59,7 +62,7 @@ constexpr std::array<std::string_view, 7> kCoreSimpleSettingsCvars = {
 // Optional cvars persisted when the host defines them (HasCvar-gated: app
 // cvars like the native-renderer knobs don't exist in every embedder, and
 // backend/platform cvars don't exist in every build).
-constexpr std::array<std::string_view, 24> kOptionalSimpleSettingsCvars = {
+constexpr std::array<std::string_view, 25> kOptionalSimpleSettingsCvars = {
     "skate3_native_render_scene",
     "skate3_native_render_scene_msaa",
     "skate3_native_render_scene_shadows",
@@ -83,7 +86,8 @@ constexpr std::array<std::string_view, 24> kOptionalSimpleSettingsCvars = {
     "input_backend",
     "audio_mute",
     "audio_device_sample_frames",
-    "user_language"};
+    "user_language",
+    "skate3_android_quality_profile"};
 
 // MSAA sample counts for the native scene renderer.
 constexpr std::array<const char*, 4> kMsaaLabels = {"Off", "2x", "4x", "8x"};
@@ -309,6 +313,16 @@ int ResolutionIndexFromScale(int32_t scale) {
 int ResolutionIndexFromCvar() {
   return ResolutionIndexFromScale(rex::cvar::Query<int32_t>("resolution_scale"));
 }
+
+#if REX_PLATFORM_ANDROID
+int AndroidQualityProfileIndexFromCvar() {
+  return HasCvar("skate3_android_quality_profile")
+             ? std::clamp(
+                   rex::cvar::Query<int32_t>("skate3_android_quality_profile"),
+                   0, static_cast<int>(kAndroidQualityProfileLabels.size()) - 1)
+             : 0;
+}
+#endif
 
 bool HasHostFrameCapCvars() {
   // The host present limiter is implemented by the D3D12 presenter; on builds
@@ -1024,6 +1038,9 @@ void SimpleSettingsDialog::LoadSettingsFromCvars() {
   graphics_api_index_ = HasGraphicsApiChoice() ? GraphicsApiIndexFromCvar() : 0;
   device_index_ = DeviceIndexFromCvar(device_list_);
   resolution_scale_index_ = ResolutionIndexFromCvar();
+#if REX_PLATFORM_ANDROID
+  android_quality_profile_index_ = AndroidQualityProfileIndexFromCvar();
+#endif
   frame_cap_index_ = FrameCapIndexFromCvar();
   aspect_ratio_index_ =
       HasCvar("skate3_ultrawide") && rex::cvar::Query<bool>("skate3_ultrawide") ? 1 : 0;
@@ -1072,7 +1089,12 @@ void SimpleSettingsDialog::LoadSettingsFromCvars() {
 }
 
 bool SimpleSettingsDialog::HasSettingsChanges() const {
-  return (HasGraphicsApiChoice() && graphics_api_index_ != GraphicsApiIndexFromCvar()) ||
+  return
+#if REX_PLATFORM_ANDROID
+         (HasCvar("skate3_android_quality_profile") &&
+          android_quality_profile_index_ != AndroidQualityProfileIndexFromCvar()) ||
+#endif
+         (HasGraphicsApiChoice() && graphics_api_index_ != GraphicsApiIndexFromCvar()) ||
          device_index_ != DeviceIndexFromCvar(device_list_) ||
          resolution_scale_index_ != ResolutionIndexFromCvar() ||
          frame_cap_index_ != FrameCapIndexFromCvar() ||
@@ -1144,6 +1166,15 @@ void SimpleSettingsDialog::ReloadProfiles() {
 void SimpleSettingsDialog::SaveVideo() {
   resolution_scale_index_ =
       std::clamp(resolution_scale_index_, 0, static_cast<int>(kResolutionScales.size()) - 1);
+#if REX_PLATFORM_ANDROID
+  android_quality_profile_index_ = std::clamp(
+      android_quality_profile_index_, 0,
+      static_cast<int>(kAndroidQualityProfileLabels.size()) - 1);
+  if (HasCvar("skate3_android_quality_profile")) {
+    rex::cvar::SetFlagByName("skate3_android_quality_profile",
+                             std::to_string(android_quality_profile_index_));
+  }
+#endif
   frame_cap_index_ = std::clamp(frame_cap_index_, 0, FrameCapUnlimitedIndex());
   aspect_ratio_index_ =
       std::clamp(aspect_ratio_index_, 0, static_cast<int>(kAspectRatioLabels.size()) - 1);
@@ -1334,21 +1365,43 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
                               std::to_string(int(out_size.y)));
         rows.push_back(std::move(row));
       }
+#if REX_PLATFORM_ANDROID
+      if (HasCvar("skate3_android_quality_profile")) {
+        RowSpec row;
+        row.kind = RowSpec::kEnum;
+        row.label = "Android Device Profile";
+        row.desc =
+            "RG406V / Performance keeps the verified 512 x 288 low-power "
+            "renderer and aggressive scene cuts. High-End / Quality restores "
+            "native 720p, original vegetation and world range, full materials, "
+            "shadows, ambient occlusion, bloom and volumetrics. Requires Apply "
+            "& Restart.";
+        for (const char* label : kAndroidQualityProfileLabels) {
+          row.options.push_back(label);
+        }
+        row.index = &android_quality_profile_index_;
+        row.reset = [this] { android_quality_profile_index_ = 0; };
+        rows.push_back(std::move(row));
+      }
+#endif
       {
         RowSpec row;
         row.kind = RowSpec::kEnum;
-        row.label = "Render Scale";
 #if REX_PLATFORM_ANDROID
+        row.label = "3D Scene Resolution";
         row.desc =
-            "Internal 3D resolution. Ultra mode renders at 512 x 288 and scales "
-            "cleanly to the RG406V display, greatly reducing GPU work. Higher modes "
-            "cost substantially more and require Apply & Restart.";
+            "The internal 3D resolution selected by the staged Android device "
+            "profile. Menus and the HUD remain at the full output resolution.";
+        const int profile = std::clamp(
+            android_quality_profile_index_, 0,
+            static_cast<int>(kAndroidSceneResolutionLabels.size()) - 1);
+        row.options.push_back(kAndroidSceneResolutionLabels[profile]);
 #else
+        row.label = "Render Scale";
         row.desc =
             "Internal 3D render resolution, as a multiple of the game's native 720p. "
             "The image is always displayed at your monitor's native resolution - "
             "higher settings supersample down to it.";
-#endif
         for (const char* label : kResolutionLabels) {
           row.options.push_back(label);
         }
@@ -1357,6 +1410,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
           resolution_scale_index_ = ResolutionIndexFromScale(
               int32_t(CvarDefaultDouble("resolution_scale", 3.0)));
         };
+#endif
         rows.push_back(std::move(row));
       }
       if (HasFrameCapControl()) {
