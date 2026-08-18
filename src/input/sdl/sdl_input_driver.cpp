@@ -353,14 +353,14 @@ X_RESULT SDLInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
     std::memcpy(out_state, &controller->state, sizeof(*out_state));
   }
 #if REX_PLATFORM_ANDROID
-  if (touch_connected) {
+  if (user_index == 0) {
     if (touch.serial != touch_serial_) {
       touch_serial_ = touch.serial;
       ++touch_packet_offset_;
     }
     out_state->packet_number =
         static_cast<uint32_t>(out_state->packet_number) + touch_packet_offset_;
-    if (is_active) {
+    if (touch_connected && is_active) {
       MergeTouchGamepad(out_state->gamepad, touch);
     }
   }
