@@ -47,7 +47,7 @@ namespace memory {
 
 namespace {
 
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
 void AlignHostPageRange(void*& base_address, size_t& length) {
   const uintptr_t page_mask = uintptr_t(page_size() - 1);
   const uintptr_t start = reinterpret_cast<uintptr_t>(base_address);
@@ -242,7 +242,7 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
       break;
   }
 
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
   if (base_address &&
       (allocation_type == AllocationType::kCommit ||
        allocation_type == AllocationType::kReserveCommit)) {
@@ -293,7 +293,7 @@ bool DeallocFixed(void* base_address, size_t length, DeallocationType deallocati
   switch (deallocation_type) {
     case DeallocationType::kDecommit: {
       // Decommit: remove access first, then release physical pages
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
       AlignHostPageRange(base_address, length);
 #endif
       if (mprotect(base_address, length, PROT_NONE) != 0) {
@@ -334,7 +334,7 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
 #endif
 
   uint32_t prot = ToPosixProtectFlags(access);
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
   AlignHostPageRange(base_address, length);
 #endif
   return mprotect(base_address, length, prot) == 0;
