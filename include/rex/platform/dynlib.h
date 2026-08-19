@@ -22,6 +22,8 @@ class DynamicLibrary {
   DynamicLibrary& operator=(DynamicLibrary&& other) noexcept;
 
   bool Load(const std::filesystem::path& path);
+  // Takes ownership of a platform dlopen/LoadLibrary handle.
+  void Adopt(void* handle);
   void Close();
   explicit operator bool() const { return handle_ != nullptr; }
 

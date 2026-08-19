@@ -10,8 +10,10 @@
  */
 
 #include <cstdlib>
+#include <filesystem>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -22,6 +24,11 @@
 #include <rex/platform.h>
 #include <rex/ui/vulkan/instance.h>
 #include <rex/ui/vulkan/presenter.h>
+
+#if REX_PLATFORM_ANDROID && defined(REX_HAS_ADRENOTOOLS)
+#include <adrenotools/driver.h>
+#include <dlfcn.h>
+#endif
 
 REXCVAR_DEFINE_BOOL(vulkan_log_debug_messages, false, "UI/Vulkan", "Log Vulkan debug messages");
 
@@ -63,10 +70,38 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
   Functions& ifn = vulkan_instance->functions_;
 
   bool functions_loaded = true;
-  if (!vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader)
+#if REX_PLATFORM_ANDROID && defined(REX_HAS_ADRENOTOOLS)
+  const char* custom_driver_dir = std::getenv("SKATE3_VULKAN_DRIVER_DIR");
+  const char* custom_driver_name = std::getenv("SKATE3_VULKAN_DRIVER_NAME");
+  const char* native_library_dir = std::getenv("SKATE3_NATIVE_LIBRARY_DIR");
+  const char* internal_files_dir = std::getenv("SKATE3_INTERNAL_FILES_DIR");
+  if (custom_driver_dir && custom_driver_dir[0] && custom_driver_name && custom_driver_name[0] &&
+      native_library_dir && native_library_dir[0] && internal_files_dir && internal_files_dir[0]) {
+    const std::filesystem::path driver_path =
+        std::filesystem::path(custom_driver_dir) / custom_driver_name;
+    std::error_code driver_file_error;
+    if (std::filesystem::is_regular_file(driver_path, driver_file_error)) {
+      void* custom_loader = adrenotools_open_libvulkan(
+          RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, internal_files_dir, native_library_dir,
+          custom_driver_dir, custom_driver_name, nullptr, nullptr);
+      if (custom_loader) {
+        vulkan_instance->loader_.Adopt(custom_loader);
+        REXLOG_INFO("Android custom Vulkan loader opened for {}", custom_driver_name);
+      } else {
+        REXLOG_ERROR("Custom Vulkan driver loader failed; falling back to the system driver");
+      }
+    } else {
+      REXLOG_ERROR(
+          "Custom Vulkan driver file is unavailable ({}); falling back to the system driver",
+          driver_file_error ? driver_file_error.message() : "not a regular file");
+    }
+  }
+#endif
+  if (!vulkan_instance->loader_ &&
+      !vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader)
 #if REX_PLATFORM_MAC
-      && !vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoaderFallback)
-      && !vulkan_instance->loader_.Load(platform::lib_names::kMoltenVK)
+      && !vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoaderFallback) &&
+      !vulkan_instance->loader_.Load(platform::lib_names::kMoltenVK)
 #endif
   ) {
     REXLOG_ERROR("Failed to load {}", platform::lib_names::kVulkanLoader);
