@@ -24,6 +24,7 @@
 #include <rex/system/thread_state.h>
 
 #include <atomic>
+#include <cstring>
 
 namespace rex::runtime {
 
@@ -34,12 +35,74 @@ FunctionDispatcher* GetBoundFunctionDispatcher() {
   return runtime ? runtime->function_dispatcher() : nullptr;
 }
 
+#if REX_PLATFORM_ANDROID
+// Skate 3 occasionally reaches three optional content / presentation callbacks
+// with a stale guest object on Android. The bad dispatch values seen in the
+// field are object sentinels or float data, not addresses of omitted recompiled
+// functions. Each call site has an existing null/default path, so initialize
+// its out parameter and follow that path instead of terminating the process.
+//
+// Keep this keyed to the exact return addresses. An unknown indirect call must
+// still trap so genuine missing recompilation and memory corruption remain
+// visible in diagnostics.
+bool RecoverKnownSkate3InvalidCallback(PPCContext& ctx, uint8_t* base) {
+  const uint32_t original_r3 = static_cast<uint32_t>(ctx.r3.u64);
+  const uint32_t original_r4 = static_cast<uint32_t>(ctx.r4.u64);
+  uint32_t output_address = 0;
+  size_t output_size = 0;
+
+  switch (static_cast<uint32_t>(ctx.lr)) {
+    case 0x82B326C4:
+      // Factory call. The caller immediately branches to its normal failure
+      // return when r3 is null.
+      ctx.r3.u64 = 0;
+      break;
+    case 0x82B3CD64:
+      // Content-size callback: r4 points at a four-byte alignment result.
+      output_address = static_cast<uint32_t>(ctx.r4.u64);
+      output_size = 4;
+      ctx.r3.u64 = 0;
+      break;
+    case 0x82E9495C:
+      // Presentation transform callback: r3 points at a four-float result.
+      output_address = static_cast<uint32_t>(ctx.r3.u64);
+      output_size = 16;
+      break;
+    default:
+      return false;
+  }
+
+  if (output_size != 0) {
+    // Both outputs live on the active guest stack. Reject wraparound and an
+    // unexpected pointer before touching the mapped guest address space.
+    const uint32_t stack_pointer = static_cast<uint32_t>(ctx.r1.u64);
+    if (output_address < stack_pointer || output_address - stack_pointer > 0x1000 ||
+        output_address > UINT32_MAX - output_size) {
+      return false;
+    }
+    std::memset(base + output_address, 0, output_size);
+  }
+
+  static std::atomic<int32_t> recovery_log_budget{24};
+  if (recovery_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+    REXLOG_WARN(
+        "Recovered invalid Skate 3 callback: target=0x{:08X} guest_lr=0x{:08X} "
+        "r3=0x{:08X} r4=0x{:08X}",
+        ctx.last_indirect_target, static_cast<uint32_t>(ctx.lr), original_r3, original_r4);
+  }
+  return true;
+}
+#endif
+
 }  // namespace
 
-static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* /*base*/) {
+static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* base) {
   auto* thread_state = ThreadState::Get();
   const uint32_t thread_id = thread_state ? thread_state->thread_id() : 0;
 #if REX_PLATFORM_ANDROID
+  if (RecoverKnownSkate3InvalidCallback(ctx, base)) {
+    return;
+  }
   // Some retail Xbox 360 titles leave optional virtual callback slots null.
   // Native PPC execution effectively has no useful work to perform for such a
   // slot, while aborting the whole Android process here makes an otherwise
@@ -51,8 +114,7 @@ static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* /*base*/) {
       REXLOG_WARN(
           "Skipped null guest callback: guest_lr=0x{:08X} guest_tid=0x{:08X} "
           "r3=0x{:08X}",
-          static_cast<uint32_t>(ctx.lr), thread_id,
-          static_cast<uint32_t>(ctx.r3.u64));
+          static_cast<uint32_t>(ctx.lr), thread_id, static_cast<uint32_t>(ctx.r3.u64));
     }
     return;
   }
@@ -61,9 +123,8 @@ static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* /*base*/) {
       "Call to invalid or unregistered function: target=0x{:08X} guest_lr=0x{:08X} "
       "guest_sp=0x{:08X} guest_tid=0x{:08X} r3=0x{:08X} r4=0x{:08X} "
       "r5=0x{:08X} r6=0x{:08X} r7=0x{:08X} r8=0x{:08X}",
-      ctx.last_indirect_target, static_cast<uint32_t>(ctx.lr),
-      static_cast<uint32_t>(ctx.r1.u64), thread_id,
-      static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
+      ctx.last_indirect_target, static_cast<uint32_t>(ctx.lr), static_cast<uint32_t>(ctx.r1.u64),
+      thread_id, static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
       static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
       static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
 }
