@@ -63,6 +63,11 @@ bool RecoverKnownSkate3InvalidCallback(PPCContext& ctx, uint8_t* base) {
       output_size = 4;
       ctx.r3.u64 = 0;
       break;
+    case 0x82B3CE2C:
+      // Optional content-validation callback. The caller immediately checks
+      // the low byte of r3 and follows its normal cleanup path when false.
+      ctx.r3.u64 = 0;
+      break;
     case 0x82E9495C:
       // Presentation transform callback: r3 points at a four-float result.
       output_address = static_cast<uint32_t>(ctx.r3.u64);
