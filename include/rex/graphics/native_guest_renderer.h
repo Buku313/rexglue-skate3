@@ -50,24 +50,28 @@ bool HasNativeGuestOutputRenderer();
 // frame (false when it yields to the emulated output).
 bool IsNativeGuestOutputActive();
 
-// ---- Wide guest output ----------------------------------------------------
-// Display aspect the native renderer wants to draw at when it is wider than
-// the guest frontbuffer's own aspect (ultrawide). 0 = disabled. Set once at
-// app startup; consumed by the command processors when sizing the guest
-// output for a swap.
-void SetNativeGuestOutputWideAspect(double aspect);
-double GetNativeGuestOutputWideAspect();
-// Applies the wide aspect to this swap's guest output and display
-// dimensions: widens guest_output_width to guest_output_height * aspect and
-// makes the display aspect match. Only widens while a renderer is registered
-// AND it served the last presented frame, so emulated fallback frames size
-// back to the frontbuffer aspect and present pillarboxed by the presenter's
-// letterbox path. Returns whether the output was widened; when it was and
-// the renderer then yields the frame, the refresh callback must return false
-// (keeping the previously presented image) instead of running the emulated
-// blit, which writes frontbuffer-aspect content.
-bool ApplyNativeGuestOutputWideAspect(uint32_t& guest_output_width, uint32_t guest_output_height,
-                                      uint32_t& display_width, uint32_t& display_height);
+// ---- Native guest-output aspect ------------------------------------------
+// Exact display aspect the native renderer wants to draw at. 0 = disabled.
+// This supports both narrower handheld displays (for example 4:3) and wider
+// ultrawide displays. Set at startup or live from settings; consumed by the
+// command processors when sizing the guest output for a swap.
+void SetNativeGuestOutputAspect(double aspect);
+double GetNativeGuestOutputAspect();
+// Temporarily keeps the configured native aspect out of emulated fallback
+// frames, such as CPU-decoded FMV. The requested aspect remains stored and
+// takes effect again as soon as native output is eligible.
+void SetNativeGuestOutputAspectEnabled(bool enabled);
+// Applies the requested aspect to this swap's guest output and display
+// dimensions by sizing guest_output_width to guest_output_height * aspect.
+// Only applies while a renderer is registered AND it served the last
+// presented frame, so emulated fallback frames return to the frontbuffer
+// aspect and use the presenter's letterbox path. Returns whether the output
+// aspect changed; when it did and the renderer then yields the frame, the
+// refresh callback must return false (keeping the previously presented
+// image) instead of running the emulated blit, which writes
+// frontbuffer-aspect content.
+bool ApplyNativeGuestOutputAspect(uint32_t& guest_output_width, uint32_t guest_output_height,
+                                  uint32_t& display_width, uint32_t& display_height);
 // native_render_suppress_emulated_draws && IsNativeGuestOutputActive():
 // command processors skip emulated draw/resolve execution (memexport draws,
 // fences, queries and PM4 parsing still run).

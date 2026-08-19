@@ -2799,17 +2799,17 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
   uint32_t display_width = std::max(uint32_t(1), uint32_t(video_mode.display_width));
   uint32_t display_height = std::max(uint32_t(1), uint32_t(video_mode.display_height));
-  // Ultrawide: while the native renderer is serving frames, allocate the
-  // guest output at the wide display aspect; emulated frames keep the
-  // frontbuffer aspect and present pillarboxed.
-  const bool native_wide_output = ApplyNativeGuestOutputWideAspect(
+  // Native aspect override: while the native renderer is serving frames,
+  // allocate the guest output at its requested aspect; emulated frames keep
+  // the frontbuffer aspect and use the presenter's letterbox path.
+  const bool native_aspect_output = ApplyNativeGuestOutputAspect(
       guest_output_width, guest_output_height, display_width, display_height);
 
   presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
       [this, guest_output_width, guest_output_height, display_width, display_height,
        frontbuffer_format, swap_texture_view, swap_post_effect, swap_source_needs_rb_swap,
-       native_wide_output](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+       native_aspect_output](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
         // In case the swap command is the only one in the frame.
         if (!BeginSubmission(true)) {
           return false;
@@ -2877,8 +2877,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
           // the gamma pass below records into the same deferred command
           // buffer.
           NativeRhiEndFrame(native_rhi_device_);
-          if (native_wide_output) {
-            // The output was sized wide for the native renderer; the
+          if (native_aspect_output) {
+            // The output was sized for the native renderer's aspect; the
             // emulated blit writes frontbuffer-aspect content, so keep the
             // previously presented image and resize on the next refresh.
             return false;

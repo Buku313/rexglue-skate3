@@ -27,6 +27,7 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/audio/audio_driver.h>
+#include <rex/graphics/native_guest_renderer.h>
 #include <rex/platform.h>
 #include <rex/ui/presenter.h>
 #include <rex/ui/window.h>
@@ -39,14 +40,13 @@ namespace {
 constexpr std::array<int32_t, 1> kResolutionScales = {1};
 constexpr std::array<const char*, 2> kAndroidQualityProfileLabels = {
     "RG406V / Performance", "High-End / Quality"};
-constexpr std::array<const char*, 2> kAndroidSceneResolutionLabels = {
-    "512 x 288", "1280 x 720"};
 #else
 constexpr std::array<int32_t, 3> kResolutionScales = {1, 2, 3};
 constexpr std::array<const char*, 3> kResolutionLabels = {"720p (1x)", "1440p (2x)",
                                                           "2160p (3x)"};
 #endif
-constexpr std::array<const char*, 2> kAspectRatioLabels = {"16:9", "21:9 (Experimental)"};
+constexpr std::array<const char*, 3> kAspectRatioLabels = {
+    "16:9 (Safe)", "4:3 Native", "Ultrawide (Experimental)"};
 constexpr std::array<double, 6> kFrameCapRates = {60.0, 90.0, 120.0, 144.0, 165.0, 240.0};
 constexpr std::array<const char*, 7> kFrameCapLabels = {"Unlimited", "60 FPS",  "90 FPS",
                                                         "120 FPS",   "144 FPS", "165 FPS",
@@ -62,7 +62,7 @@ constexpr std::array<std::string_view, 7> kCoreSimpleSettingsCvars = {
 // Optional cvars persisted when the host defines them (HasCvar-gated: app
 // cvars like the native-renderer knobs don't exist in every embedder, and
 // backend/platform cvars don't exist in every build).
-constexpr std::array<std::string_view, 26> kOptionalSimpleSettingsCvars = {
+constexpr std::array<std::string_view, 27> kOptionalSimpleSettingsCvars = {
     "skate3_native_render_scene",
     "skate3_native_render_scene_msaa",
     "skate3_native_render_scene_shadows",
@@ -88,6 +88,7 @@ constexpr std::array<std::string_view, 26> kOptionalSimpleSettingsCvars = {
     "audio_device_sample_frames",
     "user_language",
     "skate3_penguin_mod",
+    "skate3_display_aspect_mode",
     "skate3_android_quality_profile"};
 
 // MSAA sample counts for the native scene renderer.
@@ -227,6 +228,22 @@ constexpr ImU32 kColWhite = IM_COL32(255, 255, 255, 255);
 
 bool HasCvar(std::string_view name) {
   return rex::cvar::GetFlagInfo(name) != nullptr;
+}
+
+void ApplyNativeDisplayAspectMode(int mode) {
+  mode = std::clamp(mode, 0, 2);
+  if (mode == 0) {
+    rex::graphics::SetNativeGuestOutputAspect(0.0);
+    return;
+  }
+  if (mode == 1) {
+    rex::graphics::SetNativeGuestOutputAspect(4.0 / 3.0);
+    return;
+  }
+  const ImVec2 display = ImGui::GetIO().DisplaySize;
+  const double host_aspect = display.y > 0.0f ? double(display.x) / double(display.y) : 0.0;
+  rex::graphics::SetNativeGuestOutputAspect(
+      host_aspect > (16.0 / 9.0) ? host_aspect : (21.0 / 9.0));
 }
 
 std::vector<std::string_view> GetSimpleSettingsCvars() {
@@ -1044,8 +1061,13 @@ void SimpleSettingsDialog::LoadSettingsFromCvars() {
   android_quality_profile_index_ = AndroidQualityProfileIndexFromCvar();
 #endif
   frame_cap_index_ = FrameCapIndexFromCvar();
-  aspect_ratio_index_ =
-      HasCvar("skate3_ultrawide") && rex::cvar::Query<bool>("skate3_ultrawide") ? 1 : 0;
+  if (HasCvar("skate3_display_aspect_mode")) {
+    aspect_ratio_index_ =
+        std::clamp(rex::cvar::Query<int32_t>("skate3_display_aspect_mode"), 0, 2);
+  } else {
+    aspect_ratio_index_ =
+        HasCvar("skate3_ultrawide") && rex::cvar::Query<bool>("skate3_ultrawide") ? 2 : 0;
+  }
   msaa_index_ = MsaaIndexFromCvar();
   shadow_quality_index_ = ShadowQualityIndexFromCvar();
   static_shadow_res_index_ = StaticShadowResIndexFromCvar();
@@ -1102,8 +1124,6 @@ bool SimpleSettingsDialog::HasSettingsChanges() const {
          device_index_ != DeviceIndexFromCvar(device_list_) ||
          resolution_scale_index_ != ResolutionIndexFromCvar() ||
          frame_cap_index_ != FrameCapIndexFromCvar() ||
-         (HasCvar("skate3_ultrawide") &&
-          (aspect_ratio_index_ != 0) != rex::cvar::Query<bool>("skate3_ultrawide")) ||
          (HasMsaaCvar() && msaa_index_ != MsaaIndexFromCvar()) ||
          (HasShadowQualityCvars() && shadow_quality_index_ != ShadowQualityIndexFromCvar()) ||
          (HasStaticShadowCvars() &&
@@ -1231,8 +1251,14 @@ void SimpleSettingsDialog::SaveVideo() {
     }
   }
   SetBoolCvar("fullscreen", fullscreen_);
+  if (HasCvar("skate3_display_aspect_mode")) {
+    rex::cvar::SetFlagByName("skate3_display_aspect_mode",
+                             std::to_string(aspect_ratio_index_));
+    ApplyNativeDisplayAspectMode(aspect_ratio_index_);
+  }
   if (HasCvar("skate3_ultrawide")) {
-    SetBoolCvar("skate3_ultrawide", aspect_ratio_index_ != 0);
+    // Keep the legacy flag synchronized for old configs and command lines.
+    SetBoolCvar("skate3_ultrawide", aspect_ratio_index_ == 2);
   }
   if (HasFieldOfViewCvar()) {
     rex::cvar::SetFlagByName("skate3_field_of_view", std::to_string(field_of_view_));
@@ -1375,9 +1401,9 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
         row.kind = RowSpec::kEnum;
         row.label = "Android Device Profile";
         row.desc =
-            "RG406V / Performance keeps the verified 512 x 288 low-power "
+            "RG406V / Performance keeps the verified 288-line low-power "
             "renderer and aggressive scene cuts. High-End / Quality restores "
-            "native 720p, original vegetation and world range, full materials, "
+            "a 720-line scene, original vegetation and world range, full materials, "
             "shadows, ambient occlusion, bloom and volumetrics. Requires Apply "
             "& Restart.";
         for (const char* label : kAndroidQualityProfileLabels) {
@@ -1396,10 +1422,28 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
         row.desc =
             "The internal 3D resolution selected by the staged Android device "
             "profile. Menus and the HUD remain at the full output resolution.";
-        const int profile = std::clamp(
-            android_quality_profile_index_, 0,
-            static_cast<int>(kAndroidSceneResolutionLabels.size()) - 1);
-        row.options.push_back(kAndroidSceneResolutionLabels[profile]);
+        const bool high_end = std::clamp(android_quality_profile_index_, 0, 1) == 1;
+        const uint32_t width_cap = high_end ? 1280u : 512u;
+        const uint32_t height_cap = high_end ? 720u : 288u;
+        double aspect = 16.0 / 9.0;
+        if (aspect_ratio_index_ == 1) {
+          aspect = 4.0 / 3.0;
+        } else if (aspect_ratio_index_ == 2) {
+          const ImVec2 display = ImGui::GetIO().DisplaySize;
+          const double host_aspect =
+              display.y > 0.0f ? double(display.x) / double(display.y) : 0.0;
+          aspect = host_aspect > (16.0 / 9.0) ? host_aspect : (21.0 / 9.0);
+        }
+        uint32_t scene_height = height_cap;
+        uint32_t scene_width = uint32_t(double(scene_height) * aspect + 0.5);
+        if (scene_width > width_cap) {
+          scene_width = width_cap;
+          scene_height = uint32_t(double(scene_width) / aspect + 0.5);
+        }
+        scene_width = std::max(scene_width & ~1u, 2u);
+        scene_height = std::max(scene_height & ~1u, 2u);
+        row.options.push_back(std::to_string(scene_width) + " x " +
+                              std::to_string(scene_height));
 #else
         row.label = "Render Scale";
         row.desc =
@@ -1456,20 +1500,36 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
         };
         rows.push_back(std::move(row));
       }
-      if (HasCvar("skate3_ultrawide")) {
+      if (HasCvar("skate3_display_aspect_mode") || HasCvar("skate3_ultrawide")) {
         RowSpec row;
         row.kind = RowSpec::kEnum;
         row.label = "Aspect Ratio";
         row.desc =
-            "21:9 widens the world rendering for ultrawide displays. Requires "
-            "the native renderer; the emulated renderer presents 16:9.";
-        row.value_note = "21:9 is experimental";
+            "4:3 Native fills handheld screens such as the RG406V at 960 x 720 "
+            "without stretching the world. Ultrawide expands to the host display. "
+            "Both require the native renderer and apply immediately.";
+        row.value_note = "16:9 remains the safe default";
         for (const char* label : kAspectRatioLabels) {
           row.options.push_back(label);
         }
         row.index = &aspect_ratio_index_;
+        row.on_enum_change = [this](int value) {
+          aspect_ratio_index_ = std::clamp(value, 0, 2);
+          if (HasCvar("skate3_display_aspect_mode")) {
+            rex::cvar::SetFlagByName("skate3_display_aspect_mode",
+                                     std::to_string(aspect_ratio_index_));
+          }
+          if (HasCvar("skate3_ultrawide")) {
+            SetBoolCvar("skate3_ultrawide", aspect_ratio_index_ == 2);
+          }
+          ApplyNativeDisplayAspectMode(aspect_ratio_index_);
+          SaveSimpleSettingsConfig(config_path_);
+        };
         row.reset = [this] {
-          aspect_ratio_index_ = CvarDefaultBool("skate3_ultrawide", false) ? 1 : 0;
+          aspect_ratio_index_ = HasCvar("skate3_display_aspect_mode")
+                                    ? int(CvarDefaultDouble(
+                                          "skate3_display_aspect_mode", 0.0))
+                                    : (CvarDefaultBool("skate3_ultrawide", false) ? 2 : 0);
         };
         rows.push_back(std::move(row));
       }

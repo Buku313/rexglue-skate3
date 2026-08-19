@@ -116,35 +116,41 @@ bool IsNativeGuestOutputActive() {
 }
 
 namespace {
-std::atomic<double> g_wide_aspect{0.0};
+std::atomic<double> g_output_aspect{0.0};
+std::atomic<bool> g_output_aspect_enabled{true};
 }  // namespace
 
-void SetNativeGuestOutputWideAspect(double aspect) {
-  g_wide_aspect.store(aspect > 0.0 ? aspect : 0.0, std::memory_order_relaxed);
+void SetNativeGuestOutputAspect(double aspect) {
+  g_output_aspect.store(aspect > 0.0 ? aspect : 0.0, std::memory_order_relaxed);
 }
 
-double GetNativeGuestOutputWideAspect() {
-  return g_wide_aspect.load(std::memory_order_relaxed);
+double GetNativeGuestOutputAspect() {
+  return g_output_aspect.load(std::memory_order_relaxed);
 }
 
-bool ApplyNativeGuestOutputWideAspect(uint32_t& guest_output_width, uint32_t guest_output_height,
-                                      uint32_t& display_width, uint32_t& display_height) {
-  const double aspect = g_wide_aspect.load(std::memory_order_relaxed);
+void SetNativeGuestOutputAspectEnabled(bool enabled) {
+  g_output_aspect_enabled.store(enabled, std::memory_order_relaxed);
+}
+
+bool ApplyNativeGuestOutputAspect(uint32_t& guest_output_width, uint32_t guest_output_height,
+                                  uint32_t& display_width, uint32_t& display_height) {
+  const double aspect = g_output_aspect.load(std::memory_order_relaxed);
   if (aspect <= 0.0 || !guest_output_width || !guest_output_height ||
+      !g_output_aspect_enabled.load(std::memory_order_relaxed) ||
       !HasNativeGuestOutputRenderer() ||
       !g_native_output_active.load(std::memory_order_relaxed)) {
     return false;
   }
   // Even width keeps every half-resolution derived target (bloom, SSAO,
   // menu snapshots) an exact divide.
-  uint32_t wide_width =
+  uint32_t aspect_width =
       uint32_t(std::clamp(aspect * double(guest_output_height) + 0.5, 1.0, 16384.0)) & ~1u;
-  if (wide_width <= guest_output_width) {
+  if (aspect_width == guest_output_width) {
     return false;
   }
-  guest_output_width = wide_width;
+  guest_output_width = aspect_width;
   // The display aspect is the actual pixel aspect: the presenter maps the
-  // wide image edge-to-edge on a matching window.
+  // native image edge-to-edge on a matching window.
   display_width = guest_output_width;
   display_height = guest_output_height;
   return true;
