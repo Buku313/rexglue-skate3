@@ -30,7 +30,7 @@
 // TODO(benvanik): move xbox.h out
 #include <rex/system/xtypes.h>
 
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
 #include <sys/mman.h>
 #endif
 
@@ -180,7 +180,7 @@ bool Memory::Initialize() {
       break;
     }
   }
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
   if (!mapping_base_) {
     if (!MapViews(nullptr)) {
       mapping_base_ = views_.all_views[0];
@@ -192,6 +192,8 @@ bool Memory::Initialize() {
     assert_always();
     return false;
   }
+  REXSYS_INFO("Guest address space: {} MB mapped at {}",
+              kGuestBackingLength >> 20, fmt::ptr(mapping_base_));
   virtual_membase_ = mapping_base_;
   physical_membase_ = mapping_base_ + 0x100000000ull;
   // Prepare virtual heaps.
@@ -351,10 +353,10 @@ constexpr size_t kGuestMappingLength = 0x120000000ull;
 int Memory::MapViews(uint8_t* mapping_base) {
   assert_true(rex::countof(map_info) == rex::countof(views_.all_views));
 
-#if REX_PLATFORM_MAC
-  // macOS doesn't provide MAP_FIXED_NOREPLACE. Direct MAP_FIXED probing can
-  // overwrite unrelated host mappings, so first reserve the entire range as a
-  // hint and only proceed with a fixed base we own.
+#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
+  // Direct MAP_FIXED probing can overwrite unrelated host mappings. Reserve
+  // the entire range as a hint first and only install fixed alias views at a
+  // base owned by this memory instance.
   void* reservation =
       mmap(mapping_base, kGuestMappingLength, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
   if (reservation == MAP_FAILED) {
@@ -379,7 +381,7 @@ int Memory::MapViews(uint8_t* mapping_base) {
         rex::memory::PageAccess::kReadWrite, map_info[n].target_address & granularity_mask));
     if (!views_.all_views[n]) {
       // Failed, so bail and try again.
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
       munmap(mapping_base, kGuestMappingLength);
       std::fill(std::begin(views_.all_views), std::end(views_.all_views), nullptr);
 #else

@@ -21,6 +21,7 @@
 #include <rex/graphics/vulkan/shared_memory.h>
 #include <rex/logging.h>
 #include <rex/math.h>
+#include <rex/platform.h>
 #include <rex/ui/vulkan/util.h>
 
 REXCVAR_DEFINE_BOOL(vulkan_sparse_shared_memory, true, "GPU/Vulkan",
@@ -48,6 +49,23 @@ bool VulkanSharedMemory::Initialize() {
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
 
+  bool allow_sparse_shared_memory = REXCVAR_GET(vulkan_sparse_shared_memory);
+#if REX_PLATFORM_ANDROID
+  // Qualcomm's proprietary Android drivers expose sparse buffer residency on
+  // recent Adreno parts, but affected Adreno 730, 740, and 830 devices abort
+  // while the game process is entering the Vulkan runtime. The Mali-G57 test
+  // device does not take this path. Use the existing fully bound 512 MB
+  // fallback on Qualcomm until sparse residency has passed device testing.
+  constexpr uint32_t kQualcommVendorId = 0x5143;
+  if (vulkan_device->properties().vendorID == kQualcommVendorId &&
+      allow_sparse_shared_memory) {
+    allow_sparse_shared_memory = false;
+    REXGPU_WARN(
+        "Shared memory: Disabling sparse Vulkan residency for the Android "
+        "Qualcomm compatibility path");
+  }
+#endif
+
   const VkBufferCreateFlags sparse_flags =
       VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
 
@@ -62,8 +80,7 @@ bool VulkanSharedMemory::Initialize() {
   buffer_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   buffer_create_info.queueFamilyIndexCount = 0;
   buffer_create_info.pQueueFamilyIndices = nullptr;
-  if (REXCVAR_GET(vulkan_sparse_shared_memory) &&
-      vulkan_device->properties().sparseResidencyBuffer) {
+  if (allow_sparse_shared_memory && vulkan_device->properties().sparseResidencyBuffer) {
     if (dfn.vkCreateBuffer(device, &buffer_create_info, nullptr, &buffer_) == VK_SUCCESS) {
       VkMemoryRequirements buffer_memory_requirements;
       dfn.vkGetBufferMemoryRequirements(device, buffer_, &buffer_memory_requirements);
