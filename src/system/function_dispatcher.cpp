@@ -68,6 +68,13 @@ bool RecoverKnownSkate3InvalidCallback(PPCContext& ctx, uint8_t* base) {
       // the low byte of r3 and follows its normal cleanup path when false.
       ctx.r3.u64 = 0;
       break;
+    case 0x82B3C95C:
+      // Optional cleanup notification stored at object +12. The destructor
+      // checks the slot for null before calling it, but field reports show an
+      // already-released object retaining 0xFFFDFFFF here. The callback has
+      // no return value and the next instruction continues cleanup, so
+      // skipping only this exact stale dispatch preserves the retail path.
+      break;
     case 0x82E9495C:
       // Presentation transform callback: r3 points at a four-float result.
       output_address = static_cast<uint32_t>(ctx.r3.u64);
