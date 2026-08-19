@@ -36,7 +36,7 @@ FunctionDispatcher* GetBoundFunctionDispatcher() {
 }
 
 #if REX_PLATFORM_ANDROID
-// Skate 3 occasionally reaches three optional content / presentation callbacks
+// Skate 3 occasionally reaches optional content / presentation callbacks
 // with a stale guest object on Android. The bad dispatch values seen in the
 // field are object sentinels or float data, not addresses of omitted recompiled
 // functions. Each call site has an existing null/default path, so initialize
@@ -74,6 +74,35 @@ bool RecoverKnownSkate3InvalidCallback(PPCContext& ctx, uint8_t* base) {
       // already-released object retaining 0xFFFDFFFF here. The callback has
       // no return value and the next instruction continues cleanup, so
       // skipping only this exact stale dispatch preserves the retail path.
+      break;
+    case 0x82B328D4:
+      // Optional renderer/content notification. The return value is unused
+      // and the caller returns immediately afterward. Field diagnostics from
+      // Snapdragon devices show a released presentation object in r3 here,
+      // producing a non-code vtable target during the FMV transition.
+      break;
+    case 0x82F2D074:
+      // Streaming-buffer notification reached through sub_82F2BD00's tail
+      // call. Its result is unused by sub_82F2CFB8, which continues with the
+      // already-computed buffer pointer. AYN diagnostics show the optional
+      // callback slot retaining the retail 0xFFFDFFFF sentinel.
+      break;
+    case 0x82805478:
+      // Optional presentation callback reached while leaving a skipped front-
+      // end movie. The callback result is unused and the caller immediately
+      // continues its presentation sequence. An RG406V public-package cold
+      // boot exposed a released object's non-code vtable target here.
+      break;
+    case 0x828DF620:
+      // Per-item presentation notification at vtable +48. The caller does not
+      // consume a return value and advances directly to the next list node.
+      // A true first-run RG406V movie skip exposed the stale optional slot.
+      break;
+    case 0x82958D0C:
+      // Optional presentation service query at vtable +16. The caller starts
+      // with a null result and stores r3 as the new global service pointer.
+      // Preserve the caller's existing no-service path for a stale object.
+      ctx.r3.u64 = 0;
       break;
     case 0x82E9495C:
       // Presentation transform callback: r3 points at a four-float result.
