@@ -1404,7 +1404,8 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
             "RG406V / Performance keeps the verified 288-line low-power "
             "renderer and aggressive scene cuts. High-End / Quality restores "
             "a 720-line scene, original vegetation and world range, full materials, "
-            "shadows, ambient occlusion, bloom and volumetrics. Requires Apply "
+            "shadows and ambient occlusion using the portable classic output path. "
+            "Experimental HDR and MSAA remain separately opt-in. Requires Apply "
             "& Restart.";
         for (const char* label : kAndroidQualityProfileLabels) {
           row.options.push_back(label);

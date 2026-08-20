@@ -35,7 +35,13 @@ REXCVAR_DEFINE_BOOL(audio_realtime_credit_pacing, true, "Audio",
                     "times too fast.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DEFINE_BOOL(audio_stats, false, "Audio",
+#if defined(__ANDROID__)
+constexpr bool kDefaultAudioStats = true;
+#else
+constexpr bool kDefaultAudioStats = false;
+#endif
+
+REXCVAR_DEFINE_BOOL(audio_stats, kDefaultAudioStats, "Audio",
                     "Log a 5-second audio pipeline stats line: device callback rate/gaps, "
                     "frames consumed vs real time, silence insertions (underruns), queue "
                     "depth and pacing state. Turn on when diagnosing robotic/slowed/"
@@ -94,8 +100,17 @@ bool SDLAudioDriver::Initialize() {
   SDL_AudioSpec obtained_spec = {};
   desired_spec.freq = frame_frequency_;
   desired_spec.format = SDL_AUDIO_F32LE;
+#if defined(__ANDROID__)
+  // Android's low-latency paths are overwhelmingly stereo. Requesting the
+  // Xbox mix's six channels directly made AAudio reject its exclusive MMAP
+  // path on AYN Odin firmware, try every sample format, and finally demote the
+  // stream to a high-latency shared AudioTrack. Keep the six-channel guest
+  // mix internally and downmix only at the SDL output boundary.
+  desired_spec.channels = 2;
+#else
   desired_spec.channels = frame_channels_;
-  sdl_device_channels_ = frame_channels_;
+#endif
+  sdl_device_channels_ = desired_spec.channels;
   sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
                                           SDLCallback, this);
   if (!sdl_stream_) {
@@ -114,7 +129,12 @@ bool SDLAudioDriver::Initialize() {
     obtained_spec = desired_spec;
   }
 
-  if (obtained_spec.channels == 2) {
+  REXAPU_INFO(
+      "SDL audio opened: requested={} Hz/{} ch/format {}, device={} Hz/{} ch/format {}",
+      desired_spec.freq, desired_spec.channels, int(desired_spec.format), obtained_spec.freq,
+      obtained_spec.channels, int(obtained_spec.format));
+
+  if (obtained_spec.channels == 2 && desired_spec.channels != 2) {
     SDL_DestroyAudioStream(sdl_stream_);
     sdl_stream_ = nullptr;
     desired_spec.channels = 2;
@@ -147,6 +167,7 @@ bool SDLAudioDriver::Initialize() {
     if (SDL_GetAudioDeviceFormat(sdl_device, &active_spec, &device_sample_frames) &&
         device_sample_frames > 0) {
       SetAutoDeviceSampleFrames(device_sample_frames);
+      REXAPU_INFO("SDL audio device buffer: {} sample frames", device_sample_frames);
     }
   }
 
