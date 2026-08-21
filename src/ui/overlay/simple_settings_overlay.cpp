@@ -1402,11 +1402,9 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
         row.label = "Android Device Profile";
         row.desc =
             "RG406V / Performance keeps the verified 288-line low-power "
-            "renderer and aggressive scene cuts. High-End / Quality restores "
-            "a 720-line scene, original vegetation and draw range, full materials, "
-            "shadows and ambient occlusion using the portable classic output path. "
-            "It retains the game's vanilla safe world streaming. "
-            "Experimental HDR and MSAA remain separately opt-in. Requires Apply "
+            "renderer. High-End / Quality currently tests the same verified "
+            "scene feature set at a 720-line target so black-screen reports can "
+            "be isolated from optional scene features. Requires Apply "
             "& Restart.";
         for (const char* label : kAndroidQualityProfileLabels) {
           row.options.push_back(label);
