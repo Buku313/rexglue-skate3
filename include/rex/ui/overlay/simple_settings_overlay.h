@@ -117,6 +117,13 @@ class SimpleSettingsDialog final : public ImGuiDialog {
   bool profile_signed_in_ = true;
   char gamertag_buf_[32] = {};
   // Live setting values (hot cvars, applied and saved on change).
+  int android_scene_res_index_ = 4;  // 960 x 540
+  int android_texture_cap_index_ = 0;  // 128 px
+  int npc_update_rate_index_ = 1;  // every 2nd frame
+  int world_refresh_index_ = 3;    // every 8th frame
+  bool ambient_npcs_ = true;
+  bool world_detail_full_ = false;
+  bool world_texture_layers_ = false;
   bool renderer_native_ = true;
   bool ssao_ = true;
   bool static_shadows_ = true;
