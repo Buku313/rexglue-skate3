@@ -28,12 +28,27 @@
 
 #include <rex/graphics/vulkan/native_rhi_vulkan.h>
 
+#include <rex/platform.h>
+#if REX_PLATFORM_IOS
+#include <mach/mach.h>
+#include <mach/task_info.h>
+#include <mach/thread_act.h>
+#include <mach/thread_info.h>
+#include <os/proc.h>
+#include <pthread.h>
+#include <map>
+#endif
+
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -43,6 +58,75 @@
 #include <rex/ui/vulkan/mem_alloc.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
+
+#if REX_PLATFORM_MAC
+#include <pthread/qos.h>
+#endif
+
+REXCVAR_DEFINE_BOOL(
+    vulkan_table_index_verify, false, "GPU/Vulkan",
+    "Retire cached texture-table descriptor sets by scanning the whole cache "
+    "instead of trusting the per-view reverse index. Diagnostic only, and slow: "
+    "it is the O(cached sets) scan the index exists to avoid. If a one-frame "
+    "invisibility or a wrong texture disappears with this on, the index is "
+    "failing to find sets that name a destroyed view.");
+REXCVAR_DEFINE_INT32(vulkan_drain_budget_us, 2000, "GPU/Vulkan",
+                     "Microseconds per frame the backend may spend destroying retired GPU "
+                     "objects. An eviction sweep retires thousands at once and freeing them is "
+                     "allocator work that lands inside the frame; past this budget the rest wait "
+                     "for the next one. 0 removes the limit.")
+    .range(0, 100000)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(vulkan_descriptor_set_recycle, true, "GPU/Vulkan",
+                    "Put retired descriptor sets on a per-layout free list instead of freeing "
+                    "them, so the re-allocation storm after a texture eviction sweep costs a "
+                    "pointer pop rather than a scan of every descriptor pool");
+
+REXCVAR_DEFINE_INT32(vulkan_drain_catchup_max_us, 50000, "GPU/Vulkan",
+                     "Wall-clock ceiling, in microseconds, on the per-frame retired-object "
+                     "drain once the backlog is deep enough to need catching up. While it "
+                     "applies, the per-frame OBJECT cap is lifted entirely - one bound, "
+                     "not two. 0 = no ceiling and the object cap stays on.\n"
+                     "\n"
+                     "50 ms by default because both of the alternatives were measured on "
+                     "device and both were worse:\n"
+                     "  - No ceiling (what v2.5.0 shipped) does NOT mean unbounded work: "
+                     "the clock came off but the call site's 256-object cap did not, so a "
+                     "backlog of 18000 on the mission-completion screens fell by a flat "
+                     "255 a frame for seventy frames at 5-36 ms each. One of those drains "
+                     "freed its 255 objects in 508 microseconds and stopped anyway. That "
+                     "is the completion-screen slowdown.\n"
+                     "  - A 16 ms ceiling WITH an object cap of 2048 never caught up at "
+                     "all: 16321 -> 11323 and still falling by a few hundred a frame, "
+                     "which is a permanent tax on every frame rather than an occasional "
+                     "hitch, and strictly harder to diagnose.\n"
+                     "\n"
+                     "With the object cap off, 50 ms clears a cheap backlog (descriptor "
+                     "sets, ~2 us each) in a single frame and still bounds an expensive "
+                     "one (large images, ~143 us each) to three dropped frames instead of "
+                     "the 4.25-SECOND freeze that a genuinely unbounded drain produced "
+                     "after a texture-store eviction sweep.\n"
+                     "\n"
+                     "The real fix is still upstream - retire fewer objects (see "
+                     "PickStoreBudgets and the store LRU). Tune this with the SLOW frame "
+                     "line in view: `stopped_on=objects` means the cap is throttling a "
+                     "drain that had time left, `stopped_on=time` means destruction is "
+                     "genuinely slow, and `retired_backlog` must return to near zero "
+                     "between eviction sweeps.")
+    .range(0, 1000000)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(vulkan_slow_pipeline_build_warn_ms, 100, "GPU/Vulkan",
+                     "Warn when a single pipeline build takes at least this many "
+                     "milliseconds. On MoltenVK the build is SPIR-V -> MSL -> Metal and "
+                     "runs on the render thread, so a family compiled lazily on first use "
+                     "stalls presentation for seconds; nothing used to say so, in any log, "
+                     "at any level. Warn-level on purpose: it has to survive the shipped "
+                     "default. A warm pipeline cache makes the same call a file read, so "
+                     "this stays silent after the first run. 0 logs every build.")
+    .range(0, 100000)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::vulkan {
 namespace {
@@ -300,6 +384,16 @@ class NrTextureViewVulkan : public nrhi::TextureView {
   NrTextureVulkan* texture = nullptr;
 };
 
+// Slots in the packed texture-table set, summed over every table a layout
+// declares. The scene layout is the widest at 10 (six tables), overlay is 8,
+// post is 5.
+inline constexpr uint32_t kMaxPackedTableSlots = 16;
+
+// Sets per descriptor pool. SAMPLED_IMAGE capacity is derived from this and
+// kMaxPackedTableSlots so a pool can always hold maxSets worth of the widest
+// table set it might be asked for.
+inline constexpr uint32_t kDescriptorPoolMaxSets = 4096;
+
 class NrBindingLayoutVulkan : public nrhi::BindingLayout {
  public:
   struct ParamInfo {
@@ -308,21 +402,38 @@ class NrBindingLayoutVulkan : public nrhi::BindingLayout {
     // params in param order, per the frozen derivation rule).
     uint32_t set0_binding = 0;
     VkDescriptorType descriptor_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-    // Table kinds: the descriptor set index (1 + index among table params in
-    // param order) and the declared table size.
+    // Table kinds: every table lives in set 1 (see kTableSetIndex), at
+    // bindings table_index * kTableBindingStride + 0..table_size-1.
     uint32_t set_index = 0;
     uint32_t table_index = 0;  // index among table params
     uint32_t table_size = 0;
+    uint32_t table_binding_base = 0;  // table_index * kTableBindingStride
+    uint32_t table_slot_base = 0;     // start of this table in the packed view list
   };
+
+  // Every texture table shares ONE descriptor set. It used to be a set each,
+  // which made the scene layout (six tables) a SEVEN-set pipeline layout - and
+  // some mobile drivers support only four bound descriptor sets. Qualcomm's
+  // driver does not fail that layout, it segfaults inside
+  // vkCreatePipelineLayout, which is what killed every Adreno 6xx device three
+  // seconds into the first frame. Bindings are spaced by a fixed stride so a
+  // table's binding numbers do not move when a table before it changes size;
+  // gaps in binding numbers are legal.
+  static constexpr uint32_t kTableSetIndex = 1;
+  static constexpr uint32_t kTableBindingStride = nrhi::kMaxTextureTableSize;
 
   VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
   VkDescriptorSetLayout set0_layout = VK_NULL_HANDLE;
-  std::vector<VkDescriptorSetLayout> table_layouts;  // one per kTextureTable param
-  std::vector<VkSampler> immutable_samplers;         // owned
+  VkDescriptorSetLayout tables_layout = VK_NULL_HANDLE;  // set 1, all tables
+  std::vector<VkSampler> immutable_samplers;             // owned
   ParamInfo params[nrhi::kMaxBindingParams] = {};
   uint32_t param_count = 0;
   uint32_t buffer_binding_count = 0;  // dynamic-offset bindings in set 0
   uint32_t table_count = 0;
+  uint32_t total_table_slots = 0;  // sum of table_size over all table params
+  // Packed slot index -> binding number in set 1. Saves the bind path
+  // re-deriving it from the params on every descriptor write.
+  uint32_t table_slot_bindings[kMaxPackedTableSlots] = {};
   int32_t constants_param = -1;       // param index of the kConstants param
   uint32_t constants_size_bytes = 0;  // count * 4 from the desc
 };
@@ -344,6 +455,10 @@ class NrPipelineVulkan : public nrhi::Pipeline {
   // that point - the scene keeps its shaders for the process lifetime,
   // mirroring how D3D12 baked the blobs into the PSO at creation.
   VkPipeline strip_pipeline = VK_NULL_HANDLE;
+  // strip_pipeline was deliberately not built (GraphicsPipelineDesc::
+  // triangle_list_only). Kept so a stray strip bind can say "declared
+  // list-only" rather than looking like a build that silently failed.
+  bool list_only = false;
 
   // Everything needed to build the strip twin.
   VkShaderModule vs_module = VK_NULL_HANDLE;
@@ -545,14 +660,25 @@ class NrDeviceVulkan : public nrhi::Device {
     } else {
       ring_mapping_ = static_cast<uint8_t*>(ring_result_info.pMappedData);
     }
+
+    InitPipelineCache();
   }
 
   ~NrDeviceVulkan() override {
     // Callers guarantee GPU idle; release everything immediately.
     const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device_->functions();
     const VkDevice device = vulkan_device_->device();
+    if (pipeline_cache_writer_.joinable()) pipeline_cache_writer_.join();
+    SavePipelineCache(/*force=*/true);
+    if (pipeline_cache_ != VK_NULL_HANDLE) {
+      dfn.vkDestroyPipelineCache(device, pipeline_cache_, nullptr);
+      pipeline_cache_ = VK_NULL_HANDLE;
+    }
     FlushDissolvedViews();
     DrainRetired(~0ull);
+    // Recycled sets are owned by the pools destroyed below - dropping the
+    // handles is enough, and it must happen before those pools go away.
+    free_sets_.clear();
     for (auto& entry : set0_sets_) {
       dfn.vkFreeDescriptorSets(device, entry.second.pool, 1, &entry.second.set);
     }
@@ -626,8 +752,8 @@ class NrDeviceVulkan : public nrhi::Device {
       for (VkSampler sampler : layout->immutable_samplers) {
         dfn.vkDestroySampler(device, sampler, nullptr);
       }
-      for (VkDescriptorSetLayout set_layout : layout->table_layouts) {
-        dfn.vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
+      if (layout->tables_layout != VK_NULL_HANDLE) {
+        dfn.vkDestroyDescriptorSetLayout(device, layout->tables_layout, nullptr);
       }
       if (layout->set0_layout != VK_NULL_HANDLE) {
         dfn.vkDestroyDescriptorSetLayout(device, layout->set0_layout, nullptr);
@@ -926,23 +1052,75 @@ class NrDeviceVulkan : public nrhi::Device {
     if (dissolved_views_.empty()) return;
     NrProfScope prof_scope(prof_.view_destroy);
     const uint64_t submission = cp_->GetCurrentSubmission();
-    std::unordered_set<const NrTextureViewVulkan*> dissolved(dissolved_views_.begin(),
-                                                             dissolved_views_.end());
-    for (auto it = table_sets_.begin(); it != table_sets_.end();) {
-      bool references = false;
-      for (uint32_t i = 0; i < it->first.count; ++i) {
-        if (dissolved.count(it->first.views[i]) != 0) {
-          references = true;
-          break;
+    // Only the sets that actually name a dissolving view, found through the
+    // reverse index. This used to scan every cached set on every frame that
+    // destroyed anything, which is O(cached sets) - and the cache grows with
+    // the world, so the cost climbed as a session went on: measured on device
+    // rising from 2.3 ms to 8.4 ms a frame over about forty seconds of play,
+    // which is most of why a good run decayed into an unplayable one.
+    // Diagnostic: pretend every view is untracked, so retirement goes through
+    // the exhaustive scan below and the index is not consulted at all.
+    const bool verify_by_scan = REXCVAR_GET(vulkan_table_index_verify);
+    bool any_untracked = verify_by_scan;
+    for (NrTextureViewVulkan* v : dissolved_views_) {
+      if (verify_by_scan) break;
+      auto vit = view_tables_.find(v);
+      if (vit == view_tables_.end()) continue;
+      if (vit->second.untracked) {
+        any_untracked = true;
+        continue;
+      }
+      for (const TableKey& key : vit->second.keys) {
+        auto it = table_sets_.find(key);
+        if (it == table_sets_.end()) continue;  // already retired via another view
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          RetireDescriptorSetLocked(it->second, submission);
         }
+        table_sets_.erase(it);
+        // NOTHING here walks the other views naming this key. That loop -
+        // for each of the key's views, a linear scan of that view's key list
+        // comparing whole keys - is what made this function the single
+        // largest cost in the renderer. It is quadratic in how many sets a
+        // view takes part in, and the popular views (the white fallback, a
+        // shared lightmap) take part in nearly all of them; packing every
+        // texture table into one set then multiplied it again, because a key
+        // went from 1-3 view pointers to ten, so the lists got ten times as
+        // many entries and every comparison got ten times as wide. Measured
+        // on the S23 FE at 57-177 ms in a single frame, 99% of all hitch time.
+        //
+        // Leaving a retired key in another view's list is safe: the lookup
+        // above already skips a key table_sets_ no longer holds, which is
+        // exactly what a stale entry is. Growth is bounded at the push site
+        // instead, by a capped sweep - see kViewTableMaxKeys.
       }
-      if (references) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        RetireDescriptorSetLocked(it->second, submission);
+    }
+    if (any_untracked) {
+      // One pass over the cache for every untracked view dissolving now,
+      // rather than one pass each. This is the O(cached sets) scan the reverse
+      // index exists to avoid, and it is affordable here only because it runs
+      // for views that essentially never dissolve.
+      const std::unordered_set<NrTextureViewVulkan*> dying(dissolved_views_.begin(),
+                                                           dissolved_views_.end());
+      for (auto it = table_sets_.begin(); it != table_sets_.end();) {
+        bool names_dying = false;
+        for (uint32_t i = 0; i < it->first.count && !names_dying; ++i) {
+          NrTextureViewVulkan* kv = it->first.views[i];
+          if (kv != nullptr && dying.count(kv) != 0) names_dying = true;
+        }
+        if (!names_dying) {
+          ++it;
+          continue;
+        }
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          RetireDescriptorSetLocked(it->second, submission);
+        }
         it = table_sets_.erase(it);
-      } else {
-        ++it;
       }
+    }
+    for (NrTextureViewVulkan* v : dissolved_views_) {
+      view_tables_.erase(v);
     }
     std::lock_guard<std::mutex> lock(mutex_);
     for (NrTextureViewVulkan* v : dissolved_views_) {
@@ -1078,6 +1256,7 @@ class NrDeviceVulkan : public nrhi::Device {
     const VkShaderStageFlags kAllGraphics = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     std::vector<VkDescriptorSetLayoutBinding> set0_bindings;
     uint32_t table_count = 0;
+    uint32_t total_table_slots = 0;
     for (uint32_t i = 0; i < desc.param_count; ++i) {
       const nrhi::BindingParamDesc& p = desc.params[i];
       NrBindingLayoutVulkan::ParamInfo& info = layout->params[i];
@@ -1103,8 +1282,12 @@ class NrDeviceVulkan : public nrhi::Device {
         }
         case nrhi::BindingParamKind::kTextureTable: {
           info.table_index = table_count;
-          info.set_index = 1 + table_count;
+          info.set_index = NrBindingLayoutVulkan::kTableSetIndex;
           info.table_size = p.count;
+          info.table_binding_base =
+              table_count * NrBindingLayoutVulkan::kTableBindingStride;
+          info.table_slot_base = total_table_slots;
+          total_table_slots += p.count;
           ++table_count;
           break;
         }
@@ -1112,6 +1295,7 @@ class NrDeviceVulkan : public nrhi::Device {
     }
     layout->buffer_binding_count = uint32_t(set0_bindings.size());
     layout->table_count = table_count;
+    layout->total_table_slots = total_table_slots;
     for (uint32_t i = 0; i < desc.static_sampler_count; ++i) {
       VkDescriptorSetLayoutBinding binding = {};
       binding.binding = layout->buffer_binding_count + i;
@@ -1131,35 +1315,60 @@ class NrDeviceVulkan : public nrhi::Device {
       REXLOG_ERROR("nrhi-vulkan: set-0 descriptor set layout creation failed");
     }
 
-    // Sets 1..N: one per kTextureTable param, SAMPLED_IMAGE bindings
-    // 0..count-1.
-    for (uint32_t i = 0; i < desc.param_count; ++i) {
-      const nrhi::BindingParamDesc& p = desc.params[i];
-      if (p.kind != nrhi::BindingParamKind::kTextureTable) continue;
-      std::vector<VkDescriptorSetLayoutBinding> table_bindings(p.count);
-      for (uint32_t j = 0; j < p.count; ++j) {
-        table_bindings[j] = {};
-        table_bindings[j].binding = j;
-        table_bindings[j].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-        table_bindings[j].descriptorCount = 1;
-        table_bindings[j].stageFlags = kAllGraphics;
+    // Set 1: every table's SAMPLED_IMAGE bindings, table k at
+    // k * kTableBindingStride + 0..count-1. CreateShader rewrites the
+    // shaders' set/binding decorations to match.
+    if (total_table_slots > kMaxPackedTableSlots) {
+      REXLOG_ERROR(
+          "nrhi-vulkan: binding layout declares {} texture-table slots across {} tables, "
+          "more than the {} the packed set holds",
+          total_table_slots, table_count, kMaxPackedTableSlots);
+      layouts_.push_back(layout);
+      return nullptr;
+    }
+    if (table_count != 0) {
+      std::vector<VkDescriptorSetLayoutBinding> table_bindings;
+      table_bindings.reserve(total_table_slots);
+      for (uint32_t i = 0; i < desc.param_count; ++i) {
+        const nrhi::BindingParamDesc& p = desc.params[i];
+        if (p.kind != nrhi::BindingParamKind::kTextureTable) continue;
+        const uint32_t base = layout->params[i].table_binding_base;
+        for (uint32_t j = 0; j < p.count; ++j) {
+          VkDescriptorSetLayoutBinding binding = {};
+          binding.binding = base + j;
+          binding.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+          binding.descriptorCount = 1;
+          binding.stageFlags = kAllGraphics;
+          table_bindings.push_back(binding);
+        }
       }
       VkDescriptorSetLayoutCreateInfo table_layout_info = {};
       table_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-      table_layout_info.bindingCount = p.count;
+      table_layout_info.bindingCount = uint32_t(table_bindings.size());
       table_layout_info.pBindings = table_bindings.data();
-      VkDescriptorSetLayout table_layout = VK_NULL_HANDLE;
-      if (dfn.vkCreateDescriptorSetLayout(device, &table_layout_info, nullptr, &table_layout) !=
-          VK_SUCCESS) {
+      if (dfn.vkCreateDescriptorSetLayout(device, &table_layout_info, nullptr,
+                                          &layout->tables_layout) != VK_SUCCESS) {
         REXLOG_ERROR("nrhi-vulkan: texture-table descriptor set layout creation failed");
       }
-      layout->table_layouts.push_back(table_layout);
+      for (uint32_t k = 0; k < table_bindings.size(); ++k) {
+        layout->table_slot_bindings[k] = table_bindings[k].binding;
+      }
     }
 
     std::vector<VkDescriptorSetLayout> all_layouts;
     all_layouts.push_back(layout->set0_layout);
-    for (VkDescriptorSetLayout l : layout->table_layouts) {
-      all_layouts.push_back(l);
+    if (layout->tables_layout != VK_NULL_HANDLE) {
+      all_layouts.push_back(layout->tables_layout);
+    }
+    // Refuse rather than hand the driver a layout it cannot bind. Qualcomm's
+    // does not return an error for one - it faults - so checking here is the
+    // difference between the native renderer declining and the process dying.
+    if (uint32_t(all_layouts.size()) > props.maxBoundDescriptorSets) {
+      REXLOG_ERROR(
+          "nrhi-vulkan: pipeline layout needs {} descriptor sets, device allows {}",
+          all_layouts.size(), props.maxBoundDescriptorSets);
+      layouts_.push_back(layout);
+      return nullptr;
     }
     VkPipelineLayoutCreateInfo pipeline_layout_info = {};
     pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -1171,8 +1380,73 @@ class NrDeviceVulkan : public nrhi::Device {
       layouts_.push_back(layout);
       return nullptr;
     }
+    // At warn, because this is the number that mattered: the layouts used to
+    // ask for one set per table - seven for the scene - against a limit of
+    // four on affected devices; this logs the actual queried limit.
+    REXLOG_WARN(
+        "nrhi-vulkan: binding layout built with {} descriptor set(s) "
+        "({} buffer bindings, {} tables packed into {} slots); device allows {}",
+        all_layouts.size(), layout->buffer_binding_count, table_count, total_table_slots,
+        props.maxBoundDescriptorSets);
     layouts_.push_back(layout);
     return layout;
+  }
+
+  // Rewrite OpDecorate DescriptorSet/Binding so every set >= 1 becomes set 1
+  // at binding (set - 1) * kTableBindingStride + binding. Returns false and
+  // leaves `out` alone if the blob is not SPIR-V we recognise or needs no
+  // change, in which case the caller uses it as it is.
+  static bool RemapTableDescriptorSets(const uint32_t* words, size_t size_bytes,
+                                       std::vector<uint32_t>* out) {
+    constexpr uint32_t kSpirvMagic = 0x07230203u;
+    constexpr uint32_t kOpDecorate = 71u;
+    constexpr uint32_t kDecorationBinding = 33u;
+    constexpr uint32_t kDecorationDescriptorSet = 34u;
+    if (words == nullptr || size_bytes < 5 * sizeof(uint32_t) ||
+        (size_bytes % sizeof(uint32_t)) != 0) {
+      return false;
+    }
+    const size_t word_count = size_bytes / sizeof(uint32_t);
+    if (words[0] != kSpirvMagic) {
+      return false;
+    }
+    // Pass 1: which ids sit in a set that has to move, and which set.
+    std::unordered_map<uint32_t, uint32_t> id_sets;
+    bool needs_remap = false;
+    for (size_t i = 5; i < word_count;) {
+      const uint32_t op = words[i] & 0xFFFFu;
+      const uint32_t len = words[i] >> 16;
+      if (len == 0 || i + len > word_count) return false;  // malformed; leave it
+      if (op == kOpDecorate && len >= 4 && words[i + 2] == kDecorationDescriptorSet) {
+        const uint32_t set = words[i + 3];
+        if (set >= 1) {
+          id_sets[words[i + 1]] = set;
+          needs_remap = true;
+        }
+      }
+      i += len;
+    }
+    if (!needs_remap) return false;
+    // Pass 2: rewrite in a copy.
+    out->assign(words, words + word_count);
+    for (size_t i = 5; i < word_count;) {
+      const uint32_t len = words[i] >> 16;
+      const uint32_t op = words[i] & 0xFFFFu;
+      if (op == kOpDecorate && len >= 4) {
+        const uint32_t target = words[i + 1];
+        auto it = id_sets.find(target);
+        if (it != id_sets.end()) {
+          if (words[i + 2] == kDecorationDescriptorSet) {
+            (*out)[i + 3] = NrBindingLayoutVulkan::kTableSetIndex;
+          } else if (words[i + 2] == kDecorationBinding) {
+            (*out)[i + 3] = (it->second - 1) * NrBindingLayoutVulkan::kTableBindingStride +
+                            words[i + 3];
+          }
+        }
+      }
+      i += len;
+    }
+    return true;
   }
 
   nrhi::Shader* CreateShader(const nrhi::ShaderDesc& desc) override {
@@ -1182,8 +1456,21 @@ class NrDeviceVulkan : public nrhi::Device {
                    desc.entry_point != nullptr ? desc.entry_point : "?");
       return nullptr;
     }
+    // The committed SPIR-V is compiled against the old one-set-per-table
+    // plan (sets 0..6). Fold sets 1..N down onto set 1, spacing each table's
+    // bindings by kTableBindingStride, so the modules match the packed layout
+    // CreateBindingLayout now builds. Doing it here rather than in DXC keeps
+    // the offline blobs and the D3D12 path untouched, and the mapping depends
+    // only on the shader's own set numbers, so a module stays layout-agnostic.
+    std::vector<uint32_t> remapped;
+    const uint32_t* spirv = desc.spirv;
+    size_t spirv_size = desc.spirv_size_bytes;
+    if (RemapTableDescriptorSets(desc.spirv, desc.spirv_size_bytes, &remapped)) {
+      spirv = remapped.data();
+      spirv_size = remapped.size() * sizeof(uint32_t);
+    }
     VkShaderModule module =
-        ui::vulkan::util::CreateShaderModule(vulkan_device_, desc.spirv, desc.spirv_size_bytes);
+        ui::vulkan::util::CreateShaderModule(vulkan_device_, spirv, spirv_size);
     if (module == VK_NULL_HANDLE) {
       REXLOG_ERROR("nrhi-vulkan: shader module creation failed ({}:{})",
                    desc.name != nullptr ? desc.name : "?",
@@ -1232,14 +1519,23 @@ class NrDeviceVulkan : public nrhi::Device {
       delete pipeline;
       return nullptr;
     }
-    // Build the strip twin before the scene releases its shader modules.
-    // Deferring this until the first draw caused the RG406V loading path to
-    // remain on a black frame, so keep the proven eager lifetime here.
-    pipeline->strip_pipeline = BuildPipeline(*pipeline, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
-    if (pipeline->strip_pipeline == VK_NULL_HANDLE) {
-      REXLOG_ERROR("nrhi-vulkan: strip pipeline creation failed");
-      DestroyDeferred(static_cast<nrhi::Pipeline*>(pipeline));
-      return nullptr;
+    // The strip twin is built EAGERLY: the scene destroys its shaders right
+    // after pipeline creation (mirroring the D3D12 blob release), so a lazy
+    // first-strip-draw build would reference freed VkShaderModules (this was
+    // a driver crash on gameplay load).
+    //
+    // Which means every pipeline costs TWO builds, and on MoltenVK a build is
+    // a SPIR-V -> MSL -> Metal compile. For a pass that only ever draws a
+    // fullscreen triangle under kTriangleList, the second one is pure waste -
+    // so callers that know this can say so and halve their cold-cache cost.
+    pipeline->list_only = desc.triangle_list_only;
+    if (!pipeline->list_only) {
+      pipeline->strip_pipeline = BuildPipeline(*pipeline, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+      if (pipeline->strip_pipeline == VK_NULL_HANDLE) {
+        REXLOG_ERROR("nrhi-vulkan: strip pipeline creation failed");
+        DestroyDeferred(static_cast<nrhi::Pipeline*>(pipeline));
+        return nullptr;
+      }
     }
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -1261,6 +1557,17 @@ class NrDeviceVulkan : public nrhi::Device {
     return std::max(count, 1u);
   }
 
+  bool SupportsSampledTextureFormat(Format format) override {
+    const VkFormat vk_format = ToVkFormat(format);
+    if (vk_format == VK_FORMAT_UNDEFINED) {
+      return false;
+    }
+    VkFormatProperties props = {};
+    vulkan_device_->vulkan_instance()->functions().vkGetPhysicalDeviceFormatProperties(
+        vulkan_device_->physical_device(), vk_format, &props);
+    return (props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+  }
+
   uint64_t CurrentSubmission() const override { return cp_->GetCurrentSubmission(); }
   uint64_t CompletedSubmission() const override { return cp_->GetCompletedSubmission(); }
 
@@ -1277,10 +1584,13 @@ class NrDeviceVulkan : public nrhi::Device {
       // at once, and destroying them all in one frame is its own hitch (the
       // remainder drains over the following frames). 256 objects measured
       // ~5 ms worst case through the allocator.
-      DrainRetired(cp_->GetCompletedSubmission(), 256);
+      DrainRetired(cp_->GetCompletedSubmission(), 256,
+                   uint32_t(std::max(0, REXCVAR_GET(vulkan_drain_budget_us))));
     }
     ++frame_index_;
-    if ((frame_index_ % 600) == 0) {
+    // Every 600 frames is a long time when a frame can take half a second -
+    // the window that mattered most on device produced two samples.
+    if ((frame_index_ % 180) == 0) {
       // Periodic VRAM budget attribution (bimodal-FPS diagnosis): log every
       // heap's VMA usage vs the driver-reported budget, flagging device-local.
       VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
@@ -1301,6 +1611,129 @@ class NrDeviceVulkan : public nrhi::Device {
         std::lock_guard<std::mutex> lock(mutex_);
         retired_backlog = retired_.size();
       }
+      // Blocks allocated versus bytes actually live in them. The heap "use"
+      // above is device memory VMA has taken from the driver, which stays high
+      // when live allocations are scattered across blocks that cannot be
+      // released - so on its own it cannot tell growth from fragmentation.
+      // live_images/live_buffers say whether anything is simply not being freed.
+      VmaTotalStatistics vma_stats = {};
+      vmaCalculateStatistics(allocator_, &vma_stats);
+      size_t live_textures = 0, live_buffers = 0, live_views = 0;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        live_textures = live_textures_.size();
+        live_buffers = live_buffers_.size();
+        live_views = live_views_.size();
+      }
+      REXLOG_INFO(
+          "nrhi-vulkan vma: blocks={} ({}MB) allocs={} ({}MB) unused={}MB | live tex={} buf={} "
+          "view={}",
+          vma_stats.total.statistics.blockCount, vma_stats.total.statistics.blockBytes >> 20,
+          vma_stats.total.statistics.allocationCount,
+          vma_stats.total.statistics.allocationBytes >> 20,
+          (vma_stats.total.statistics.blockBytes - vma_stats.total.statistics.allocationBytes) >>
+              20,
+          live_textures, live_buffers, live_views);
+#if REX_PLATFORM_IOS
+      // Where the frame actually goes.
+      //
+      // The renderer's own numbers say it costs almost nothing - hundredths of
+      // a millisecond a frame - while the delivered frame sits above 33ms, so
+      // the time is being spent somewhere this file cannot see: the recompiled
+      // guest threads, or the command processor interpreting PM4. Those are
+      // very different problems with very different fixes, and nothing in the
+      // log distinguished them. Cumulative per-thread CPU, differenced between
+      // two reports, does: a thread at ~100% of a wall-clock second is the one
+      // setting the frame rate.
+      {
+        static std::mutex s_thread_cpu_mutex;
+        static std::map<uint64_t, uint64_t> s_thread_cpu_us;
+        static std::chrono::steady_clock::time_point s_thread_cpu_at;
+
+        thread_act_array_t threads = nullptr;
+        mach_msg_type_number_t thread_count = 0;
+        if (task_threads(mach_task_self(), &threads, &thread_count) == KERN_SUCCESS) {
+          const auto now = std::chrono::steady_clock::now();
+          std::lock_guard<std::mutex> lock(s_thread_cpu_mutex);
+          const double window_s =
+              s_thread_cpu_at.time_since_epoch().count()
+                  ? std::chrono::duration<double>(now - s_thread_cpu_at).count()
+                  : 0.0;
+          std::map<uint64_t, uint64_t> current;
+          std::vector<std::pair<double, std::string>> busiest;
+          for (mach_msg_type_number_t i = 0; i < thread_count; ++i) {
+            thread_identifier_info_data_t id_info = {};
+            mach_msg_type_number_t id_count = THREAD_IDENTIFIER_INFO_COUNT;
+            thread_basic_info_data_t basic = {};
+            mach_msg_type_number_t basic_count = THREAD_BASIC_INFO_COUNT;
+            if (thread_info(threads[i], THREAD_IDENTIFIER_INFO,
+                            reinterpret_cast<thread_info_t>(&id_info), &id_count) != KERN_SUCCESS ||
+                thread_info(threads[i], THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&basic),
+                            &basic_count) != KERN_SUCCESS) {
+              continue;
+            }
+            const uint64_t cpu_us =
+                uint64_t(basic.user_time.seconds + basic.system_time.seconds) * 1000000ull +
+                uint64_t(basic.user_time.microseconds + basic.system_time.microseconds);
+            current[id_info.thread_id] = cpu_us;
+            if (window_s <= 0.0) {
+              continue;
+            }
+            const auto previous = s_thread_cpu_us.find(id_info.thread_id);
+            if (previous == s_thread_cpu_us.end() || cpu_us < previous->second) {
+              continue;
+            }
+            const double busy = double(cpu_us - previous->second) / 1e6 / window_s;
+            if (busy < 0.05) {
+              continue;
+            }
+            char name[64] = {};
+            pthread_t pt = pthread_from_mach_thread_np(threads[i]);
+            if (!pt || pthread_getname_np(pt, name, sizeof(name)) != 0 || !name[0]) {
+              std::snprintf(name, sizeof(name), "tid%llu",
+                            static_cast<unsigned long long>(id_info.thread_id));
+            }
+            busiest.emplace_back(busy, name);
+          }
+          for (mach_msg_type_number_t i = 0; i < thread_count; ++i) {
+            mach_port_deallocate(mach_task_self(), threads[i]);
+          }
+          vm_deallocate(mach_task_self(), vm_address_t(threads),
+                        vm_size_t(thread_count * sizeof(thread_act_t)));
+
+          if (!busiest.empty()) {
+            std::sort(busiest.begin(), busiest.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+            std::string line;
+            for (size_t i = 0; i < busiest.size() && i < 6; ++i) {
+              if (!line.empty()) {
+                line += ' ';
+              }
+              line += fmt::format("{}={:.0f}%", busiest[i].second, busiest[i].first * 100.0);
+            }
+            REXLOG_INFO("ios cpu ({:.0f}s): {}", window_s, line);
+          }
+          s_thread_cpu_us = std::move(current);
+          s_thread_cpu_at = now;
+        }
+      }
+
+      // The Vulkan numbers above are device memory, which on a unified-memory
+      // phone is only part of what jetsam counts. This is the whole process as
+      // the kernel sees it, next to what the kernel will still let it have -
+      // the pair that says whether a run is about to be killed, and which the
+      // Vulkan totals cannot say on their own.
+      {
+        task_vm_info_data_t vm_info = {};
+        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info),
+                      &count) == KERN_SUCCESS) {
+          REXLOG_INFO("ios mem: footprint={}MB (peak {}MB) headroom={}MB compressed={}MB",
+                      vm_info.phys_footprint >> 20, vm_info.ledger_phys_footprint_peak >> 20,
+                      os_proc_available_memory() >> 20, vm_info.compressed >> 20);
+        }
+      }
+#endif
       REXLOG_INFO(
           "nrhi-vulkan mem: {} | bufs upload dl={}MB host={}MB, default dl={}MB host={}MB | "
           "retired={} | ring peak={}KB ovf={}",
@@ -1369,6 +1802,7 @@ class NrDeviceVulkan : public nrhi::Device {
 
   void EndFrame() {
     cmd_.EndFrame();
+    SavePipelineCache(/*force=*/false);
     // Render-thread CPU attribution for slow frames (throttled 8 per 5 s).
     const uint64_t total_us = prof_.Total();
     if (total_us >= 4000) {
@@ -1383,17 +1817,37 @@ class NrDeviceVulkan : public nrhi::Device {
         REXLOG_INFO(
             "nrhi-vulkan: SLOW frame {}us: pass_open={}us/{} flush={}us/{} copies={}us/{} "
             "table_miss={}us/{} set0_miss={}us/{} view_destroy={}us/{} view_create={}us/{} "
-            "const={}us/{} pso={}us/{} drain={}us/{}",
+            "const={}us/{} pso={}us/{} drain={}us/{} retired_backlog={} "
+            "drain_freed={} recycled={} not_ready={} over_budget={} stopped_on={}",
             total_us, prof_.pass_open.us, prof_.pass_open.count, prof_.flush_barriers.us,
             prof_.flush_barriers.count, prof_.copies.us, prof_.copies.count, prof_.table_miss.us,
             prof_.table_miss.count, prof_.set0_miss.us, prof_.set0_miss.count,
             prof_.view_destroy.us, prof_.view_destroy.count, prof_.view_create.us,
             prof_.view_create.count, prof_.const_slice.us, prof_.const_slice.count,
             prof_.pipeline_build.us, prof_.pipeline_build.count, prof_.drain.us,
-            prof_.drain.count);
+            prof_.drain.count,
+            // Backlog too: a drain that is falling behind decays the frame
+            // rate over minutes and is invisible in the per-frame timings.
+            retired_backlog_,
+            // ...and what the drain did with the budget it had. `not_ready` is
+            // work the GPU still owns, which no budget can touch; `over_budget`
+            // is work that was ready and was left for later. If `stopped_on` is
+            // "objects" while the drain is also cheap, the per-frame cap is the
+            // limiter and raising it costs nothing.
+            retired_destroyed_, retired_recycled_, retired_not_ready_, retired_over_budget_,
+            retired_hit_object_cap_ ? "objects" : (retired_over_budget_ ? "time" : "done"));
       }
     }
   }
+
+  std::thread pipeline_cache_writer_;
+  VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+  std::string pipeline_cache_path_;
+  std::atomic<bool> pipeline_cache_dirty_{false};
+  // One background write at a time; a save that arrives while one is in
+  // flight leaves the cache dirty for the next interval instead of queueing.
+  std::atomic<bool> pipeline_cache_write_in_flight_{false};
+  std::chrono::steady_clock::time_point pipeline_cache_saved_at_{};
 
   NrFrameProf prof_;
 
@@ -1672,12 +2126,14 @@ class NrDeviceVulkan : public nrhi::Device {
     return entry.set;
   }
 
-  // Cached texture-table set for (per-param set layout, ordered view tuple)
-  // with white-fallback substitution already applied by the caller.
-  VkDescriptorSet GetTableSet(VkDescriptorSetLayout set_layout,
+  // Cached texture-table set for (the layout's one table set, ordered view
+  // tuple over every table it declares) with white-fallback substitution
+  // already applied by the caller. `views` is the packed list: table 0's
+  // slots, then table 1's, and so on.
+  VkDescriptorSet GetTableSet(const NrBindingLayoutVulkan* layout,
                               NrTextureViewVulkan* const* views, uint32_t count) {
     TableKey key{};
-    key.layout = set_layout;
+    key.layout = layout->tables_layout;
     key.count = count;
     for (uint32_t i = 0; i < count; ++i) {
       key.views[i] = views[i];
@@ -1687,9 +2143,9 @@ class NrDeviceVulkan : public nrhi::Device {
 
     NrProfScope prof_scope(prof_.table_miss);
     SetEntry entry;
-    if (!AllocateDescriptorSet(set_layout, &entry)) return VK_NULL_HANDLE;
-    VkDescriptorImageInfo image_infos[nrhi::kMaxTextureTableSize];
-    VkWriteDescriptorSet writes[nrhi::kMaxTextureTableSize];
+    if (!AllocateDescriptorSet(layout->tables_layout, &entry)) return VK_NULL_HANDLE;
+    VkDescriptorImageInfo image_infos[kMaxPackedTableSlots];
+    VkWriteDescriptorSet writes[kMaxPackedTableSlots];
     for (uint32_t i = 0; i < count; ++i) {
       image_infos[i] = {};
       image_infos[i].imageView = views[i] != nullptr ? views[i]->view : white_view_;
@@ -1697,7 +2153,7 @@ class NrDeviceVulkan : public nrhi::Device {
       writes[i] = {};
       writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
       writes[i].dstSet = entry.set;
-      writes[i].dstBinding = i;
+      writes[i].dstBinding = layout->table_slot_bindings[i];
       writes[i].descriptorCount = 1;
       writes[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
       writes[i].pImageInfo = &image_infos[i];
@@ -1705,19 +2161,98 @@ class NrDeviceVulkan : public nrhi::Device {
     vulkan_device_->functions().vkUpdateDescriptorSets(vulkan_device_->device(), count, writes, 0,
                                                        nullptr);
     table_sets_.emplace(key, entry);
+    // Index the set by the views it names, so destroying a view can find the
+    // sets that reference it instead of every set that exists.
+    for (uint32_t i = 0; i < count; ++i) {
+      NrTextureViewVulkan* v = views[i];
+      if (v == nullptr) continue;
+      // Appended without checking for a duplicate: this runs only on a cache
+      // miss, so table_sets_ did not hold the key, and a scan to prove it is
+      // absent here too would be linear in how many sets the view takes part
+      // in - which for the white fallback is nearly all of them.
+      //
+      // FlushDissolvedViews no longer removes a retired key from the other
+      // views naming it, so dead keys accumulate here instead. Sweep them out
+      // when the list outgrows its watermark: one pass, then the next sweep is
+      // due at twice what survived. That bounds the list at ~2x its live size
+      // and costs amortized O(1) per push, in place of a per-retirement scan
+      // that cost far more. Duplicates are possible (a key can be retired and
+      // later formed again once a dissolved view's address is reused), so the
+      // sweep drops those too and the bound stays honest.
+      auto& vt = view_tables_[v];
+      if (vt.untracked) continue;
+      vt.keys.push_back(key);
+      if (vt.keys.size() < kViewTableMaxKeys) continue;
+      // At the cap: sweep the keys already retired. Bounded by the cap, so
+      // this is a fixed small cost however long the session runs. A sweep
+      // proportional to the whole list was measured costing up to 12 ms in a
+      // single cache miss, because the popular views' lists keep growing.
+      auto& keys = vt.keys;
+      keys.erase(std::remove_if(keys.begin(), keys.end(),
+                                [this](const TableKey& k) {
+                                  return table_sets_.find(k) == table_sets_.end();
+                                }),
+                 keys.end());
+      if (keys.size() >= kViewTableMaxKeys / 2) {
+        // Still nearly full of LIVE keys, so this view genuinely takes part in
+        // that many sets - the white fallback and the shared lightmaps do.
+        // Tracking it costs more than the scan it saves, so stop: its dissolve
+        // falls back to one pass over the cache. Those views are created once
+        // and live as long as the device, so that pass is close to never.
+        vt.untracked = true;
+        std::vector<TableKey>().swap(keys);
+      }
+    }
     return entry.set;
   }
 
-  // Both topology variants are available before the scene releases the
-  // shader modules used to create them.
+  // Both topology variants are built eagerly at creation (the scene destroys
+  // its shader modules right after CreateGraphicsPipeline, so nothing may be
+  // built lazily from them at draw time).
   VkPipeline GetPipelineVariant(NrPipelineVulkan* p, nrhi::PrimitiveTopology topology) {
-    return topology == nrhi::PrimitiveTopology::kTriangleList ? p->list_pipeline
-                                                              : p->strip_pipeline;
+    if (topology == nrhi::PrimitiveTopology::kTriangleList) {
+      return p->list_pipeline;
+    }
+    if (p->strip_pipeline == VK_NULL_HANDLE && p->list_only) {
+      // Binding a list-only pipeline under a strip topology. Returning null
+      // here would drop the draw silently, which is the failure mode that
+      // costs a day to find; say it once and fall back to the list variant so
+      // the geometry at least appears (wrong topology is visible, missing
+      // geometry is not).
+      static std::atomic<bool> s_warned{false};
+      if (!s_warned.exchange(true, std::memory_order_relaxed)) {
+        REXLOG_ERROR(
+            "nrhi-vulkan: a pipeline declared triangle_list_only (vs '{}' ps "
+            "'{}') was bound under a STRIP topology - falling back to the list "
+            "variant. Clear triangle_list_only on it.",
+            p->vs_entry, p->ps_entry);
+      }
+      return p->list_pipeline;
+    }
+    return p->strip_pipeline;
   }
 
   std::vector<NrTextureVulkan*>& pending_clear_textures() { return pending_clear_textures_; }
 
  private:
+  // Bound per layout so a pathological churn pattern cannot pin pool capacity
+  // in the free list forever; past it, sets go back to the pool as before.
+  static constexpr size_t kMaxFreeSetsPerLayout = 4096;
+
+  // splitmix64 finalizer. Handles are pointers, so the low bits are alignment
+  // zeros and the high bits barely move - hashing them raw piles a whole cache
+  // into a few buckets.
+  static size_t MixHandle(uint64_t v) {
+    v += 0x9e3779b97f4a7c15ull;
+    v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ull;
+    v = (v ^ (v >> 27)) * 0x94d049bb133111ebull;
+    return static_cast<size_t>(v ^ (v >> 31));
+  }
+
+  static size_t MixCombine(size_t h, uint64_t v) {
+    return h ^ (MixHandle(v) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+  }
+
   struct RetiredObject {
     uint64_t submission = 0;
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -1730,11 +2265,15 @@ class NrDeviceVulkan : public nrhi::Device {
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
     VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
+    // Which layout the set was allocated from - a recycled set can only be
+    // handed back for the same layout, and the set itself does not carry it.
+    VkDescriptorSetLayout descriptor_set_layout = VK_NULL_HANDLE;
   };
 
   struct SetEntry {
     VkDescriptorSet set = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
   };
 
   struct RenderPassKey {
@@ -1777,11 +2316,28 @@ class NrDeviceVulkan : public nrhi::Device {
       }
       return false;
     }
+    bool operator==(const Set0Key& o) const {
+      if (layout != o.layout || count != o.count) return false;
+      for (uint32_t i = 0; i < count; ++i) {
+        if (buffers[i] != o.buffers[i]) return false;
+      }
+      return true;
+    }
+    struct Hash {
+      size_t operator()(const Set0Key& k) const {
+        size_t h = MixHandle(reinterpret_cast<uint64_t>(k.layout));
+        h = MixCombine(h, k.count);
+        for (uint32_t i = 0; i < k.count; ++i) {
+          h = MixCombine(h, reinterpret_cast<uint64_t>(k.buffers[i]));
+        }
+        return h;
+      }
+    };
   };
 
   struct TableKey {
     VkDescriptorSetLayout layout;
-    NrTextureViewVulkan* views[nrhi::kMaxTextureTableSize];
+    NrTextureViewVulkan* views[kMaxPackedTableSlots];
     uint32_t count;
     bool operator<(const TableKey& o) const {
       if (layout != o.layout) return layout < o.layout;
@@ -1791,38 +2347,124 @@ class NrDeviceVulkan : public nrhi::Device {
       }
       return false;
     }
+    bool operator==(const TableKey& o) const {
+      if (layout != o.layout || count != o.count) return false;
+      for (uint32_t i = 0; i < count; ++i) {
+        if (views[i] != o.views[i]) return false;
+      }
+      return true;
+    }
+    struct Hash {
+      size_t operator()(const TableKey& k) const {
+        size_t h = MixHandle(reinterpret_cast<uint64_t>(k.layout));
+        h = MixCombine(h, k.count);
+        for (uint32_t i = 0; i < k.count; ++i) {
+          h = MixCombine(h, reinterpret_cast<uint64_t>(k.views[i]));
+        }
+        return h;
+      }
+    };
+  };
+
+  // Largest per-view key list kept. Reaching it triggers one bounded sweep of
+  // retired keys; a view still near the cap afterwards stops being tracked.
+  static constexpr size_t kViewTableMaxKeys = 1024;
+
+  // One view's entry in the reverse index: the keys naming it, or a flag
+  // saying it takes part in too many sets to be worth listing (see the push
+  // in GetTableSet and the fallback scan in FlushDissolvedViews).
+  struct ViewTableKeys {
+    std::vector<TableKey> keys;
+    bool untracked = false;
   };
 
   bool AllocateDescriptorSet(VkDescriptorSetLayout layout, SetEntry* out) {
     const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device_->functions();
     const VkDevice device = vulkan_device_->device();
+    out->layout = layout;
+    // A set retired by an eviction sweep is reusable exactly as it is: every
+    // caller rewrites all of its bindings with vkUpdateDescriptorSets before
+    // binding it (GetSet0 and GetTableSet both do, on every miss), and
+    // DrainRetired only releases a set once the GPU has passed the submission
+    // that used it. Popping one costs a pointer read where the pool path below
+    // costs a driver call per pool - on MoltenVK a failing
+    // vkAllocateDescriptorSets still walks argument-buffer storage, and the
+    // sweeps that retire thousands of sets are followed immediately by the
+    // frame that re-misses on all of them.
+    if (descriptor_set_recycle_) {
+      auto free_it = free_sets_.find(layout);
+      if (free_it != free_sets_.end() && !free_it->second.empty()) {
+        *out = free_it->second.back();
+        free_it->second.pop_back();
+        return true;
+      }
+    }
     for (int attempt = 0; attempt < 2; ++attempt) {
-      if (!descriptor_pools_.empty()) {
+      // The pool that satisfied the last allocation is overwhelmingly likely
+      // to satisfy this one; without the cursor every miss restarts the scan
+      // from the newest pool and re-walks the ones it just found full.
+      if (last_alloc_pool_ < descriptor_pools_.size()) {
         VkDescriptorSetAllocateInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        info.descriptorPool = descriptor_pools_.back();
+        info.descriptorPool = descriptor_pools_[last_alloc_pool_];
         info.descriptorSetCount = 1;
         info.pSetLayouts = &layout;
         VkDescriptorSet set = VK_NULL_HANDLE;
         if (dfn.vkAllocateDescriptorSets(device, &info, &set) == VK_SUCCESS) {
           out->set = set;
-          out->pool = descriptor_pools_.back();
+          out->pool = descriptor_pools_[last_alloc_pool_];
           return true;
         }
+      }
+      // Every pool, newest first - not just the newest one. Sets are freed
+      // individually (that is what FREE_DESCRIPTOR_SET_BIT is for), so a pool
+      // that filled once has capacity again as its sets retire. Only ever
+      // asking the newest pool stranded all of that: under view churn the
+      // newest pool fills, a fresh one is built, and the cycle repeats. Pool
+      // creation is not cheap on MoltenVK - 4096 sets and 16384 sampled images
+      // of argument-buffer storage - so those rebuilds were landing in the
+      // frame as tens of milliseconds of table_miss, and the dead pools were
+      // never reclaimed.
+      for (size_t i = descriptor_pools_.size(); i-- > 0;) {
+        if (i == last_alloc_pool_) continue;  // just tried it
+        VkDescriptorSetAllocateInfo info = {};
+        info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        info.descriptorPool = descriptor_pools_[i];
+        info.descriptorSetCount = 1;
+        info.pSetLayouts = &layout;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        if (dfn.vkAllocateDescriptorSets(device, &info, &set) == VK_SUCCESS) {
+          out->set = set;
+          out->pool = descriptor_pools_[i];
+          last_alloc_pool_ = i;
+          return true;
+        }
+      }
+      if (attempt != 0) {
+        break;
       }
       // Grow: sets are freed individually on retirement, so pools need the
       // free-descriptor-set flag. Immutable-sampler bindings still consume
       // SAMPLER pool capacity.
+      //
+      // SAMPLED_IMAGE is sized against maxSets, not independently. These
+      // numbers were chosen when one table set held 1-3 images, so 16384
+      // covered 4096 sets comfortably. Packing every table into one set made
+      // a scene table set cost kMaxPackedTableSlots images, and 16384 then ran
+      // out after ~1600 sets - the pool hit its image limit at 40% of the sets
+      // it was built to hold, and grew that much sooner. Every growth is a
+      // vkCreateDescriptorPool inside a frame. Size it from the packing
+      // constant so the two cannot drift apart again.
       VkDescriptorPoolSize sizes[4] = {
           {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4096},
           {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1024},
-          {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16384},
+          {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kDescriptorPoolMaxSets * kMaxPackedTableSlots},
           {VK_DESCRIPTOR_TYPE_SAMPLER, 2048},
       };
       VkDescriptorPoolCreateInfo pool_info = {};
       pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
       pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-      pool_info.maxSets = 4096;
+      pool_info.maxSets = kDescriptorPoolMaxSets;
       pool_info.poolSizeCount = 4;
       pool_info.pPoolSizes = sizes;
       VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -1831,6 +2473,9 @@ class NrDeviceVulkan : public nrhi::Device {
         return false;
       }
       descriptor_pools_.push_back(pool);
+      last_alloc_pool_ = descriptor_pools_.size() - 1;
+      REXLOG_WARN("nrhi-vulkan: grew descriptor pools to {} (every existing pool was full)",
+                  descriptor_pools_.size());
     }
     REXLOG_ERROR("nrhi-vulkan: descriptor set allocation failed");
     return false;
@@ -1841,16 +2486,153 @@ class NrDeviceVulkan : public nrhi::Device {
     r.submission = submission;
     r.descriptor_set = entry.set;
     r.descriptor_pool = entry.pool;
+    r.descriptor_set_layout = entry.layout;
     retired_.push_back(r);
   }
 
-  void DrainRetired(uint64_t completed, size_t max_objects = SIZE_MAX) {
+  // A retirement that carries nothing but a descriptor set - what
+  // RetireDescriptorSetLocked produces. Only those can go on the free list;
+  // anything holding an image or a buffer has to go through the allocator.
+  static bool IsDescriptorSetOnlyRetirement(const RetiredObject& r) {
+    return r.buffer == VK_NULL_HANDLE && r.image == VK_NULL_HANDLE &&
+           r.view == VK_NULL_HANDLE && r.pipelines[0] == VK_NULL_HANDLE &&
+           r.pipelines[1] == VK_NULL_HANDLE && r.shader_module == VK_NULL_HANDLE &&
+           r.framebuffer == VK_NULL_HANDLE;
+  }
+
+  void DrainRetired(uint64_t completed, size_t max_objects = SIZE_MAX,
+                    uint32_t max_us = 0) {
     NrProfScope prof_scope(prof_.drain);
+    if (!drain_budget_logged_) {
+      drain_budget_logged_ = true;
+      REXLOG_INFO(
+          "nrhi-vulkan: retired-object drain budget {}us/frame ({} objects max, floor 1 below "
+          "backlog {} else {}, backlog widen {} / unbounded {})",
+          max_us, max_objects == SIZE_MAX ? 0u : uint32_t(max_objects),
+          kDrainFloorRelaxBacklog, kDrainFloorObjects, kDrainBacklogHigh,
+          kDrainBacklogUnbounded);
+    }
     const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device_->functions();
     const VkDevice device = vulkan_device_->device();
     size_t destroyed = 0;
+    // The object cap alone is a poor proxy for cost - a 4 MB image and a small
+    // buffer are each "one object" - so a 256-object budget was measured
+    // spending 107 ms in a single frame during an eviction sweep. That
+    // overruns the frame badly enough that MoltenVK's wait for a drawable
+    // expires, which it reports as a lost device. Bound the wall clock
+    // instead; whatever is left drains next frame.
+    //
+    // BUT THE DRAIN MUST KEEP UP. A pure time budget starves it: destroying
+    // one large image can itself take milliseconds, so a 2 ms budget freed
+    // about two objects a frame while eviction retired thousands. The backlog
+    // grew, the GPU heap went to 1361 MB against a 250 MB texture store, and
+    // the frame rate decayed from 53 fps to 21 over two minutes - trading the
+    // hitch for a leak. So: always destroy a floor of objects regardless of
+    // the clock, and widen the budget as the backlog grows, because falling
+    // behind costs more than a stutter does.
+    const size_t backlog = retired_.size();
+    retired_backlog_ = backlog;
+    // Widen the budget as the backlog grows - but NEVER remove it. This used
+    // to set max_us = 0 (unbounded) past kDrainBacklogUnbounded, on the
+    // reasoning that catching up matters more than one frame's smoothness.
+    // Measured on an iPhone 13 mini, 2026-09-01, that produced a single frame
+    // of 4.25 SECONDS, of which 4.24 s was this function, clearing a backlog
+    // of 17843 after a texture-store eviction sweep. The clock was removed at
+    // exactly the moment it had the most work to bound, so the worst backlog
+    // bought the worst freeze.
+    //
+    // The opposite failure is real too and is why the unbounded branch was
+    // added: a flat 2 ms budget freed about two objects a frame while
+    // eviction retired thousands, the heap grew to 1361 MB and the frame rate
+    // decayed 53 -> 21 fps over two minutes. So scale BOTH bounds with the
+    // backlog instead of dropping either: at 8x the time and 8x the objects a
+    // 17k backlog clears in a handful of frames of visible-but-survivable
+    // hitching rather than one four-second stall.
+    if (completed == ~uint64_t(0)) {
+      max_us = 0;
+      max_objects = SIZE_MAX;
+    } else if (backlog > kDrainBacklogUnbounded) {
+      const uint32_t ceiling = uint32_t(std::max(0, REXCVAR_GET(vulkan_drain_catchup_max_us)));
+      max_us = ceiling;
+      // Catching up means catching up: with a wall clock to stop it, the
+      // per-frame OBJECT cap must come off, because it is the bound that was
+      // actually binding.
+      //
+      // Measured on an iPhone 13 mini, 2026-09-02, on the mission-completion
+      // screens: a backlog near 18000 fell by a flat 255 a frame for seventy
+      // frames, and one of those drains freed its 255 in 508 MICROSECONDS
+      // before stopping. The clock had been removed (max_us = 0) exactly as
+      // intended, and then a 256-object cap left over from the call site ended
+      // a drain that had spent half a millisecond, with 18000 still waiting.
+      // Every frame of that catch-up cost 5-36 ms of destruction, which is what
+      // the player felt as the completion screen crawling.
+      //
+      // The earlier failed experiment - a 16 ms ceiling that never caught up,
+      // 16321 -> 11323 and falling by a few hundred a frame - kept an object
+      // cap of 2048 alongside the clock, so it was throttled the same way.
+      // That is the mistake being corrected here, not repeated: one bound, not
+      // two.
+      max_objects = ceiling != 0 ? SIZE_MAX : max_objects;
+    } else if (backlog > kDrainBacklogHigh && max_us != 0) {
+      max_us *= 4;
+    }
+    // How many objects are exempt from the clock. The floor exists so the
+    // drain always makes progress when a single destroy costs milliseconds -
+    // without it a flat budget freed about two objects a frame while eviction
+    // retired thousands, and the heap ran away. But "always makes progress"
+    // needs only ONE object when nothing is piling up, and exempting four
+    // costs the whole frame: measured on the S23 FE at 6.0 ms freeing 4
+    // objects with a backlog of 12, and 9.7 ms freeing 3 with a backlog of 6 -
+    // a visible hitch spent catching up on nothing. Above the relax point the
+    // floor is unchanged, and the budget widening above kDrainBacklogHigh and
+    // the catch-up ceiling above kDrainBacklogUnbounded are untouched, so the
+    // starvation case this floor was written for behaves exactly as before.
+    const size_t floor_objects =
+        backlog < kDrainFloorRelaxBacklog ? size_t(1) : kDrainFloorObjects;
+    const auto drain_start = std::chrono::steady_clock::now();
+    bool out_of_time = false;
+    size_t recycled = 0;
+    size_t not_ready = 0;
+    size_t over_budget = 0;
     std::erase_if(retired_, [&](const RetiredObject& r) {
-      if (r.submission >= completed || destroyed >= max_objects) return false;
+      if (r.submission >= completed) {
+        ++not_ready;
+        return false;
+      }
+      // Recycling a set is a pointer push, not allocator work, so it does not
+      // spend the per-frame budget. That is the point: an eviction sweep
+      // retires thousands of sets at once and the very next frame re-misses on
+      // all of them, so draining them at 256 a frame is what left the misses
+      // to rebuild capacity through the pools.
+      if (descriptor_set_recycle_ && r.descriptor_set != VK_NULL_HANDLE &&
+          r.descriptor_set_layout != VK_NULL_HANDLE && IsDescriptorSetOnlyRetirement(r)) {
+        std::vector<SetEntry>& free_list = free_sets_[r.descriptor_set_layout];
+        if (free_list.size() < kMaxFreeSetsPerLayout) {
+          free_list.push_back(
+              SetEntry{r.descriptor_set, r.descriptor_pool, r.descriptor_set_layout});
+          ++recycled;
+          return true;
+        }
+      }
+      if (destroyed >= max_objects || out_of_time) {
+        ++over_budget;
+        return false;
+      }
+      // Checked before EVERY destroy, not sampled every eighth: a single
+      // vmaDestroyImage of a large texture can run into milliseconds on
+      // MoltenVK, so eight of them blew a 2 ms budget out to 73 ms. A
+      // steady_clock read is tens of nanoseconds against that, and per-object
+      // checking bounds the overshoot to one object. The floor is exempt so
+      // the drain always makes progress.
+      if (max_us != 0 && destroyed >= floor_objects) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::steady_clock::now() - drain_start)
+                                 .count();
+        if (elapsed >= int64_t(max_us)) {
+          out_of_time = true;
+          return false;
+        }
+      }
       ++destroyed;
       if (r.framebuffer != VK_NULL_HANDLE) dfn.vkDestroyFramebuffer(device, r.framebuffer, nullptr);
       if (r.view != VK_NULL_HANDLE) dfn.vkDestroyImageView(device, r.view, nullptr);
@@ -1867,6 +2649,15 @@ class NrDeviceVulkan : public nrhi::Device {
       if (r.buffer != VK_NULL_HANDLE) vmaDestroyBuffer(allocator_, r.buffer, r.buffer_allocation);
       return true;
     });
+    retired_recycled_ = recycled;
+    retired_destroyed_ = destroyed;
+    retired_not_ready_ = not_ready;
+    retired_over_budget_ = over_budget;
+    // Which of the two bounds stopped it. The distinction is the whole point:
+    // out of TIME means destruction is genuinely slow this frame and spreading
+    // it is right, while out of OBJECTS with time to spare means the cap is
+    // throttling a catch-up that could have finished.
+    retired_hit_object_cap_ = !out_of_time && destroyed >= max_objects;
   }
 
   void DestroyGuestOutputWrapper(NrTextureVulkan* wrapper) {
@@ -1952,6 +2743,134 @@ class NrDeviceVulkan : public nrhi::Device {
       REXLOG_ERROR("nrhi-vulkan: white fallback view creation failed");
       white_view_ = VK_NULL_HANDLE;
     }
+  }
+
+  // Pipeline creation on MoltenVK means translating SPIR-V to MSL and handing
+  // it to the Metal compiler: measured here at 362-686 ms for a single shader,
+  // and the scene rebuilds a ~80-pipeline family whenever a variant flips.
+  // Vulkan's own cache is the supported way to keep that work between runs -
+  // MoltenVK serialises the compiled MSL into it - and nothing was creating
+  // one, so every launch recompiled everything from scratch.
+  void InitPipelineCache() {
+    const char* dir = nrhi::GetShaderBytecodeCacheDirectory();
+    if (dir != nullptr && *dir != '\0') {
+      std::error_code ec;
+      std::filesystem::create_directories(dir, ec);
+      pipeline_cache_path_ = (std::filesystem::path(dir) / "vk_pipeline_cache.bin").string();
+    }
+
+    std::vector<uint8_t> initial;
+    if (!pipeline_cache_path_.empty()) {
+      if (std::FILE* f = std::fopen(pipeline_cache_path_.c_str(), "rb")) {
+        std::fseek(f, 0, SEEK_END);
+        const long size = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        if (size > 0) {
+          initial.resize(size_t(size));
+          if (std::fread(initial.data(), 1, initial.size(), f) != initial.size()) {
+            initial.clear();
+          }
+        }
+        std::fclose(f);
+      }
+    }
+
+    VkPipelineCacheCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    // A cache written by another device or driver version is rejected by the
+    // header check rather than trusted, so feeding it back is safe.
+    info.initialDataSize = initial.size();
+    info.pInitialData = initial.empty() ? nullptr : initial.data();
+    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device_->functions();
+    if (dfn.vkCreatePipelineCache(vulkan_device_->device(), &info, nullptr, &pipeline_cache_) !=
+        VK_SUCCESS) {
+      pipeline_cache_ = VK_NULL_HANDLE;
+      REXLOG_WARN("nrhi-vulkan: pipeline cache creation failed; shaders will compile every run");
+      return;
+    }
+    REXLOG_INFO("nrhi-vulkan: pipeline cache {} ({} bytes) from '{}'",
+                initial.empty() ? "created empty" : "loaded", initial.size(),
+                pipeline_cache_path_.empty() ? "<no cache dir>" : pipeline_cache_path_);
+  }
+
+  // iOS tears the process down with _Exit and the app is far more likely to be
+  // killed in the background than to shut down cleanly, so a save that only
+  // ran at destruction would essentially never run. Persist on a timer during
+  // play instead, and only when something was actually added.
+  void SavePipelineCache(bool force) {
+    if (pipeline_cache_ == VK_NULL_HANDLE || pipeline_cache_path_.empty()) {
+      return;
+    }
+    if (!pipeline_cache_dirty_.load(std::memory_order_relaxed)) {
+      return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && now - pipeline_cache_saved_at_ < std::chrono::seconds(30)) {
+      return;
+    }
+    pipeline_cache_saved_at_ = now;
+
+    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device_->functions();
+    const VkDevice device = vulkan_device_->device();
+    size_t size = 0;
+    if (dfn.vkGetPipelineCacheData(device, pipeline_cache_, &size, nullptr) != VK_SUCCESS ||
+        size == 0) {
+      return;
+    }
+    std::vector<uint8_t> data(size);
+    if (dfn.vkGetPipelineCacheData(device, pipeline_cache_, &size, data.data()) != VK_SUCCESS) {
+      return;
+    }
+    data.resize(size);
+    pipeline_cache_dirty_.store(false, std::memory_order_relaxed);
+
+    // The blob is several megabytes and this is called from EndFrame, on the
+    // thread driving the emulated GPU. Writing it there bills the frame for a
+    // synchronous flash write, and because the call sits outside the frame
+    // profiler's buckets the cost did not even show up in the SLOW frame line.
+    // Hand the bytes to a writer and return.
+    if (force) {
+      WritePipelineCacheBlob(std::move(data));
+      return;
+    }
+    if (pipeline_cache_write_in_flight_.exchange(true)) {
+      // A previous save is still writing. Nothing is lost: the cache stays
+      // marked dirty below and the next interval picks it up.
+      pipeline_cache_dirty_.store(true, std::memory_order_relaxed);
+      return;
+    }
+    if (pipeline_cache_writer_.joinable()) pipeline_cache_writer_.join();
+    pipeline_cache_writer_ = std::thread([this, data = std::move(data)]() mutable {
+#if REX_PLATFORM_MAC
+      pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+      WritePipelineCacheBlob(std::move(data));
+      pipeline_cache_write_in_flight_.store(false);
+    });
+  }
+
+  // Write beside the target and rename: a cache truncated by a kill midway
+  // through the write would be rejected on load, throwing away every shader
+  // compiled so far.
+  void WritePipelineCacheBlob(std::vector<uint8_t> data) {
+    const std::string tmp = pipeline_cache_path_ + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr) {
+      return;
+    }
+    const bool wrote = std::fwrite(data.data(), 1, data.size(), f) == data.size();
+    std::fclose(f);
+    std::error_code ec;
+    if (!wrote) {
+      std::filesystem::remove(tmp, ec);
+      return;
+    }
+    std::filesystem::rename(tmp, pipeline_cache_path_, ec);
+    if (ec) {
+      std::filesystem::remove(tmp, ec);
+      return;
+    }
+    REXLOG_INFO("nrhi-vulkan: pipeline cache saved ({} bytes)", data.size());
   }
 
   VkPipeline BuildPipeline(const NrPipelineVulkan& p, VkPrimitiveTopology topology) {
@@ -2082,8 +3001,33 @@ class NrDeviceVulkan : public nrhi::Device {
     info.renderPass = render_pass;
     info.subpass = 0;
     VkPipeline pipeline = VK_NULL_HANDLE;
-    VkResult result = dfn.vkCreateGraphicsPipelines(vulkan_device_->device(), VK_NULL_HANDLE, 1,
+    // Time it. On MoltenVK this call is SPIR-V -> MSL -> Metal (measured at
+    // 362-686 ms for one shader, see InitPipelineCache below), it runs on the
+    // render thread by the interface contract at the top of this file, and it
+    // used to log nothing at all on success. A family built lazily on the
+    // frame it is first needed therefore stalled the thread that presents for
+    // seconds with no trace in the log - which is exactly how the photo-editor
+    // chain shipped, and why a player's crash report could not be read.
+    //
+    // WARN, not INFO: this has to survive the shipped default (log_level=warn)
+    // or it cannot do the one job it exists for. The threshold keeps it silent
+    // on a warm cache, where the same call is a file read.
+    const auto build_start = std::chrono::steady_clock::now();
+    VkResult result = dfn.vkCreateGraphicsPipelines(vulkan_device_->device(), pipeline_cache_, 1,
                                                     &info, nullptr, &pipeline);
+    const int64_t build_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - build_start)
+                                 .count();
+    if (build_ms >= REXCVAR_GET(vulkan_slow_pipeline_build_warn_ms)) {
+      REXLOG_WARN(
+          "nrhi-vulkan: pipeline build took {} ms (vs '{}' ps '{}') - a cold "
+          "shader cache compiling on the render thread. Several of these in one "
+          "frame is a multi-second stall.",
+          build_ms, p.vs_entry, p.ps_entry);
+    }
+    // MoltenVK stores the generated MSL in the cache, so this is what turns a
+    // second run's shader compilation into a file read.
+    pipeline_cache_dirty_.store(true, std::memory_order_relaxed);
     if (result != VK_SUCCESS) {
       REXLOG_ERROR("nrhi-vulkan: vkCreateGraphicsPipelines failed ({}, vs '{}' ps '{}')",
                    int32_t(result), p.vs_entry, p.ps_entry);
@@ -2148,8 +3092,52 @@ class NrDeviceVulkan : public nrhi::Device {
   std::map<RenderPassKey, VkRenderPass> render_passes_;
   std::map<FramebufferKey, VkFramebuffer> framebuffers_;
   std::vector<VkDescriptorPool> descriptor_pools_;
-  std::map<Set0Key, SetEntry> set0_sets_;
-  std::map<TableKey, SetEntry> table_sets_;
+  // Destroyed every frame whatever the clock says, so the drain cannot be
+  // starved into falling permanently behind the retire rate. Kept small: a
+  // single vmaDestroyImage of a large texture can run to tens of milliseconds,
+  // and a floor of 24 let a frame spend 62ms destroying five objects because
+  // the time check does not apply until the floor is met. Four bounds that
+  // worst case while still guaranteeing progress; the backlog escalation below
+  // is what handles a genuine flood.
+  static constexpr size_t kDrainFloorObjects = 4;
+  // Backlog below which the floor drops to one object: there is nothing to
+  // catch up on, so the clock should govern instead of the floor.
+  static constexpr size_t kDrainFloorRelaxBacklog = 64;
+  // Backlog sizes at which the time budget widens, then stops applying.
+  static constexpr size_t kDrainBacklogHigh = 512;
+  static constexpr size_t kDrainBacklogUnbounded = 2048;
+
+  bool drain_budget_logged_ = false;
+  // Retired objects still awaiting destruction after the last drain.
+  size_t retired_backlog_ = 0;
+  // What the last drain actually did, and why it stopped. The backlog alone
+  // says a drain is losing but not to what: on the mission-completion screens
+  // it sat near 18000 while the drain freed a flat ~255 a frame at 5-36 ms,
+  // which is the per-frame object cap being the binding constraint rather than
+  // the clock - invisible in every number logged before this. Composition
+  // matters too, because a retirement carrying only a descriptor set is
+  // recycled for the price of a pointer push while one carrying an image goes
+  // through the allocator.
+  size_t retired_recycled_ = 0;    // sets returned to a free list (cheap)
+  size_t retired_destroyed_ = 0;   // objects actually destroyed (the expensive half)
+  size_t retired_not_ready_ = 0;   // still owned by the GPU - cannot be touched yet
+  size_t retired_over_budget_ = 0; // ready, but the frame's budget ran out
+  bool retired_hit_object_cap_ = false;
+  // Index of the pool that satisfied the last allocation; tried first.
+  size_t last_alloc_pool_ = SIZE_MAX;
+  // Retired sets waiting to be handed out again, per layout. Render-thread
+  // only, like the caches below it - DrainRetired runs from BeginFrame and
+  // from the destructor, both on the render thread.
+  std::unordered_map<VkDescriptorSetLayout, std::vector<SetEntry>> free_sets_;
+  const bool descriptor_set_recycle_ = REXCVAR_GET(vulkan_descriptor_set_recycle);
+  // Hashed, not ordered: these are pure lookup caches, and the tree spent a
+  // per-draw lookup walking a dozen comparisons of a key that is eight view
+  // pointers wide.
+  std::unordered_map<Set0Key, SetEntry, Set0Key::Hash> set0_sets_;
+  std::unordered_map<TableKey, SetEntry, TableKey::Hash> table_sets_;
+  // Reverse of table_sets_: which cached sets name a given view, so destroying
+  // a view does not have to scan every set in the cache.
+  std::unordered_map<NrTextureViewVulkan*, ViewTableKeys> view_tables_;
   std::vector<NrBindingLayoutVulkan*> layouts_;  // owned; no destroy API on the interface
   std::map<VkImage, NrTextureVulkan*> guest_outputs_;
   std::vector<NrTextureVulkan*> pending_clear_textures_;
@@ -2323,7 +3311,6 @@ bool NrCmdVulkan::EnsureDrawState() {
   DeferredCommandBuffer& cmd = device->cp()->deferred_command_buffer();
 
   VkPipeline variant = device->GetPipelineVariant(pipeline_, topology_);
-  if (variant == VK_NULL_HANDLE) return false;
   if (variant != bound_pipeline_) {
     cmd.CmdVkBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, variant);
     bound_pipeline_ = variant;
@@ -2360,16 +3347,33 @@ bool NrCmdVulkan::EnsureDrawState() {
     }
   }
 
-  for (uint32_t i = 0; i < layout_->param_count; ++i) {
-    const NrBindingLayoutVulkan::ParamInfo& p = layout_->params[i];
-    if (p.kind != nrhi::BindingParamKind::kTextureTable) continue;
-    if (!table_dirty_[p.table_index]) continue;
-    VkDescriptorSet set = device->GetTableSet(layout_->table_layouts[p.table_index],
-                                              table_views_[p.table_index], p.table_size);
-    if (set != VK_NULL_HANDLE) {
-      cmd.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, layout_->pipeline_layout,
-                                  p.set_index, 1, &set, 0, nullptr);
-      table_dirty_[p.table_index] = false;
+  // All tables share set 1, so any dirty table means re-fetching and
+  // rebinding the one set that holds them all.
+  if (layout_->table_count != 0) {
+    bool any_dirty = false;
+    for (uint32_t k = 0; k < layout_->table_count; ++k) {
+      if (table_dirty_[k]) {
+        any_dirty = true;
+        break;
+      }
+    }
+    if (any_dirty) {
+      NrTextureViewVulkan* packed[kMaxPackedTableSlots] = {};
+      for (uint32_t i = 0; i < layout_->param_count; ++i) {
+        const NrBindingLayoutVulkan::ParamInfo& p = layout_->params[i];
+        if (p.kind != nrhi::BindingParamKind::kTextureTable) continue;
+        for (uint32_t j = 0; j < p.table_size; ++j) {
+          packed[p.table_slot_base + j] = table_views_[p.table_index][j];
+        }
+      }
+      VkDescriptorSet set = device->GetTableSet(layout_, packed, layout_->total_table_slots);
+      if (set != VK_NULL_HANDLE) {
+        cmd.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, layout_->pipeline_layout,
+                                    NrBindingLayoutVulkan::kTableSetIndex, 1, &set, 0, nullptr);
+        for (uint32_t k = 0; k < layout_->table_count; ++k) {
+          table_dirty_[k] = false;
+        }
+      }
     }
   }
   return true;
@@ -2401,8 +3405,17 @@ void NrCmdVulkan::SetRootConstants(uint32_t param, uint32_t count, const void* v
                                    uint32_t dest_offset_in_values) {
   (void)param;
   if (dest_offset_in_values + count > 64) return;
-  std::memcpy(constants_shadow_ + dest_offset_in_values, values, count * sizeof(uint32_t));
-  constants_dirty_ = true;
+  const size_t bytes = count * sizeof(uint32_t);
+  uint32_t* dst = constants_shadow_ + dest_offset_in_values;
+  // A write that changes nothing is not a new constant block. Without this
+  // check every draw took a fresh 256-byte ring slice and a descriptor rebind
+  // even when it had set exactly the values already there, and the scene issues
+  // 600-900 of these a frame. The texture tables next door already dedupe for
+  // the same reason.
+  if (constants_dirty_ || std::memcmp(dst, values, bytes) != 0) {
+    std::memcpy(dst, values, bytes);
+    constants_dirty_ = true;
+  }
 }
 
 void NrCmdVulkan::SetConstantBuffer(uint32_t param, nrhi::Buffer* buffer, uint64_t offset) {

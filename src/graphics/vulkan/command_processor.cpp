@@ -61,6 +61,10 @@
 #include <rex/ui/vulkan/util.h>
 
 // Legacy backend compatibility aliases for shared readback controls.
+// Defined by the presenter; shared so one spurious MoltenVK device loss is
+// budgeted the same way on both sides of the GPU.
+REXCVAR_DECLARE(int32_t, vulkan_device_lost_soft_retries);
+
 REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
                     "Read render-to-texture results on the CPU")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -161,6 +165,16 @@ REXCVAR_DEFINE_INT32(vulkan_gpu_clock_log_interval_frames, 0, "GPU/Vulkan",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::vulkan {
+
+// How long after a background-caused device loss the losses that follow are
+// forgiven without spending the soft-retry budget. iOS keeps completing the
+// command buffers it refused for a few milliseconds after the app is foreground
+// again - measured at 20 ms on an iPhone 13 mini - so this is three orders of
+// magnitude of headroom over the race it exists for, while still expiring
+// inside a session so a genuinely lost device is reported rather than hidden
+// behind a frozen screen.
+constexpr int64_t kBackgroundDeviceLossGraceNs = 10'000'000'000;  // 10 s
+
 
 namespace {
 
@@ -1244,19 +1258,20 @@ bool VulkanCommandProcessor::SetupContext() {
     return false;
   }
   if (!device_properties.vertexPipelineStoresAndAtomics) {
-#if REX_PLATFORM_ANDROID
-    // Mobile Mali parts may omit vertex-stage storage writes. The Android
-    // Skate 3 port replaces scene rendering with the native renderer, and the
-    // translator already has a compute-stage fallback for memory export.
+    // Not fatal on its own. The stage bits below already add COMPUTE when this
+    // is missing, which is the path for vertex memexport, and the only draw
+    // that cannot be served is one that actually exports from a vertex shader
+    // - caught where it happens rather than by refusing the device outright.
+    // Refusing meant a Mali-G77 could not start the app at all.
+    if (REXCVAR_GET(vulkan_require_vertex_pipeline_stores_and_atomics)) {
+      REXGPU_ERROR(
+          "Vulkan vertexPipelineStoresAndAtomics is required for GPU emulation and "
+          "D3D12 parity, but unsupported by the selected device");
+      return false;
+    }
     REXGPU_WARN(
-        "Vulkan vertexPipelineStoresAndAtomics is unavailable; continuing "
-        "with the Android native-renderer compatibility path");
-#else
-    REXGPU_ERROR(
-        "Vulkan vertexPipelineStoresAndAtomics is required for GPU emulation and "
-        "D3D12 parity, but unsupported by the selected device");
-    return false;
-#endif
+        "Vulkan vertexPipelineStoresAndAtomics is unsupported; vertex memexport will "
+        "go through compute shaders and a draw that needs it will fail");
   }
   if (!device_properties.geometryShader) {
     if (REXCVAR_GET(vulkan_require_geometry_shader)) {
@@ -2799,17 +2814,17 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
   uint32_t display_width = std::max(uint32_t(1), uint32_t(video_mode.display_width));
   uint32_t display_height = std::max(uint32_t(1), uint32_t(video_mode.display_height));
-  // Native aspect override: while the native renderer is serving frames,
-  // allocate the guest output at its requested aspect; emulated frames keep
-  // the frontbuffer aspect and use the presenter's letterbox path.
-  const bool native_aspect_output = ApplyNativeGuestOutputAspect(
+  // Ultrawide: while the native renderer is serving frames, allocate the
+  // guest output at the wide display aspect; emulated frames keep the
+  // frontbuffer aspect and present pillarboxed.
+  const bool native_wide_output = ApplyNativeGuestOutputAspect(
       guest_output_width, guest_output_height, display_width, display_height);
 
   presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
       [this, guest_output_width, guest_output_height, display_width, display_height,
        frontbuffer_format, swap_texture_view, swap_post_effect, swap_source_needs_rb_swap,
-       native_aspect_output](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+       native_wide_output](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
         // In case the swap command is the only one in the frame.
         if (!BeginSubmission(true)) {
           return false;
@@ -2877,8 +2892,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
           // the gamma pass below records into the same deferred command
           // buffer.
           NativeRhiEndFrame(native_rhi_device_);
-          if (native_aspect_output) {
-            // The output was sized for the native renderer's aspect; the
+          if (native_wide_output) {
+            // The output was sized wide for the native renderer; the
             // emulated blit writes frontbuffer-aspect content, so keep the
             // previously presented image and resize on the next refresh.
             return false;
@@ -6709,6 +6724,104 @@ void VulkanCommandProcessor::WriteGuestOcclusionResult(uint32_t sample_count_add
   sample_counts->StencilFail_B = 0;
 }
 
+// A lost device reported by MoltenVK is usually a CAMetalDrawable wait that
+// expired on a long frame, not a dead GPU. The presenter has said so for a
+// while and drops the frame (VulkanPresenter::SoftenDeviceLoss); the command
+// processor instead latched device_lost_, and that latch is permanent -
+// BeginSubmission then refuses every submission for the rest of the process,
+// the guest blocks forever on GPU progress that cannot arrive, and the player
+// gets a black screen with the audio still playing. Share the same budget so
+// one spurious loss costs a frame rather than the session.
+bool VulkanCommandProcessor::SoftenDeviceLoss(const char* stage) {
+  // A backgrounded app is REFUSED the GPU by iOS - every submit returns
+  // VK_ERROR_DEVICE_LOST with
+  // kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted, and they
+  // arrive as fast as the queue can be driven: eight of them inside 16 ms was
+  // enough to exhaust a budget meant for occasional drawable timeouts, and the
+  // app then killed itself with "Graphics device lost". None of that is a lost
+  // device, and it fixes itself the moment the app is foreground again, so it
+  // must never be counted or turned fatal.
+  if (!rex::graphics::IsAppForeground()) {
+    static std::atomic<uint32_t> s_bg{0};
+    const uint32_t n = s_bg.fetch_add(1, std::memory_order_relaxed);
+    if (n < 4 || (n & (n - 1)) == 0) {
+      REXGPU_WARN(
+          "GPU: {} reported a lost device while the app is in the background "
+          "(occurrence {}); iOS does not permit GPU work there - dropping it and "
+          "carrying on",
+          stage, n + 1);
+    }
+    // Remember when, because the refusals outlive the background state - see
+    // below.
+    background_device_loss_ns_.store(
+        std::chrono::steady_clock::now().time_since_epoch().count(),
+        std::memory_order_relaxed);
+    return true;
+  }
+  // Foreground now, but were we a moment ago? Coming back from the background
+  // is not instantaneous down at the queue: the command buffers iOS refused
+  // while the app was away keep completing with
+  // kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted for a few
+  // milliseconds after IsAppForeground() has already flipped to true. Those
+  // are the SAME refusals as the branch above - the app just won the race to
+  // observe the transition first - and charging them to the foreground budget
+  // is what actually killed the app.
+  //
+  // Measured on an iPhone 13 mini, 2026-09-01 21:54:02: 65 background-attributed
+  // losses at 21:54:01, then eight more inside 20 MILLISECONDS that were
+  // attributed to the foreground, exhausting a budget of 8 meant to span 30
+  // SECONDS, and the ninth aborted the process with "Graphics device lost". The
+  // user sees the game quit to the home screen after resuming from the pause
+  // screen or the app switcher. The budget is sized for the occasional
+  // CAMetalDrawable timeout - a rate of one every few seconds - so any burst
+  // arriving faster than that is by construction not what it is there to catch.
+  //
+  // So: once a background loss has been seen, keep softening for free until a
+  // submission actually SUCCEEDS - or until the grace window below expires.
+  // A success is the signal that says the GPU is really ours again and it
+  // cannot be faked by more failures; the window is what stops "forgive until
+  // success" from meaning "forgive forever" when the device really is gone,
+  // which would trade an honest abort for a permanently black screen.
+  const int64_t background_loss_ns = background_device_loss_ns_.load(std::memory_order_relaxed);
+  const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+  if (background_loss_ns != 0 && now_ns - background_loss_ns < kBackgroundDeviceLossGraceNs) {
+    static std::atomic<uint32_t> s_resume{0};
+    const uint32_t n = s_resume.fetch_add(1, std::memory_order_relaxed);
+    if (n < 4 || (n & (n - 1)) == 0) {
+      REXGPU_WARN(
+          "GPU: {} reported a lost device just after the app returned to the "
+          "foreground (occurrence {}); this is the backlog of work iOS refused "
+          "while it was in the background - dropping it without spending the "
+          "soft-retry budget, until a submission succeeds",
+          stage, n + 1);
+    }
+    return true;
+  }
+  const int32_t budget = REXCVAR_GET(vulkan_device_lost_soft_retries);
+  if (budget <= 0) {
+    return false;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (soft_device_loss_window_start_ == std::chrono::steady_clock::time_point{} ||
+      now - soft_device_loss_window_start_ >= std::chrono::seconds(30)) {
+    soft_device_loss_window_start_ = now;
+    soft_device_loss_count_ = 0;
+  }
+  if (soft_device_loss_count_ >= uint32_t(budget)) {
+    REXGPU_ERROR(
+        "GPU: {} reported a lost device {} times within 30s - past the soft-retry budget, "
+        "treating it as a real device loss",
+        stage, soft_device_loss_count_);
+    return false;
+  }
+  ++soft_device_loss_count_;
+  REXGPU_WARN(
+      "GPU: {} reported a lost device; dropping the work ({} of {} allowed in this 30s window). "
+      "On MoltenVK this is normally a CAMetalDrawable wait that timed out, not a dead device.",
+      stage, soft_device_loss_count_, budget);
+  return true;
+}
+
 void VulkanCommandProcessor::InitializeTrace() {
   CommandProcessor::InitializeTrace();
 
@@ -6783,7 +6896,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
       fences_awaited += await_submission - submission_completed_;
     } else {
       REXGPU_ERROR("Failed to await submission completion Vulkan fences");
-      if (wait_result == VK_ERROR_DEVICE_LOST) {
+      if (wait_result == VK_ERROR_DEVICE_LOST && !SoftenDeviceLoss("Awaiting submission fences")) {
         device_lost_ = true;
       }
     }
@@ -6795,7 +6908,11 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
     VkResult fence_status =
         dfn.vkWaitForFences(device, 1, &submissions_in_flight_fences_[fences_awaited], VK_TRUE, 0);
     if (fence_status != VK_SUCCESS) {
-      if (fence_status == VK_ERROR_DEVICE_LOST) {
+      // This path used to latch device_lost_ with no log at all, so a session
+      // that lost every future submission here left nothing in the log to say
+      // why the screen went black.
+      if (fence_status == VK_ERROR_DEVICE_LOST &&
+          !SoftenDeviceLoss("Polling submission fences")) {
         device_lost_ = true;
       }
       break;
@@ -7313,9 +7430,16 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
           vulkan_device->AcquireQueue(vulkan_device->queue_family_graphics_compute(), 0);
       submit_result = dfn.vkQueueSubmit(queue_acquisition.queue(), 1, &submit_info, fence);
     }
+    if (submit_result == VK_SUCCESS) {
+      // The GPU is genuinely ours again - stop forgiving losses for free. See
+      // SoftenDeviceLoss for why a successful submit is the signal used here
+      // rather than a timer or the foreground flag.
+      background_device_loss_ns_.store(0, std::memory_order_relaxed);
+    }
     if (submit_result != VK_SUCCESS) {
       REXGPU_ERROR("Failed to submit a Vulkan command buffer");
-      if (submit_result == VK_ERROR_DEVICE_LOST && !device_lost_) {
+      if (submit_result == VK_ERROR_DEVICE_LOST && !device_lost_ &&
+          !SoftenDeviceLoss("Submitting a command buffer")) {
         device_lost_ = true;
         if (graphics_system_) {
           graphics_system_->OnHostGpuLossFromAnyThread(true);

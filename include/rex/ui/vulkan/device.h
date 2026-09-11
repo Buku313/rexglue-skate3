@@ -60,6 +60,10 @@ class VulkanDevice {
     uint32_t maxImageArrayLayers = 256;
     uint32_t maxStorageBufferRange = uint32_t(1) << 27;
     uint32_t maxSamplerAllocationCount = 4000;
+    // Vulkan guarantees at least four sets; the device limit is queried below.
+    uint32_t maxBoundDescriptorSets = 4;
+    uint32_t maxDescriptorSetUniformBuffersDynamic = 8;
+    uint32_t maxDescriptorSetStorageBuffersDynamic = 4;
     uint32_t maxPerStageDescriptorSamplers = 16;
     uint32_t maxPerStageDescriptorStorageBuffers = 4;
     uint32_t maxPerStageDescriptorSampledImages = 16;
@@ -196,6 +200,7 @@ class VulkanDevice {
     bool ext_1_1_KHR_bind_memory2 = false;              // #158
     bool ext_1_2_KHR_spirv_1_4 = false;                 // #237
     bool ext_EXT_memory_budget = false;                 // #238
+    bool ext_EXT_external_memory_host = false;          // #180
     // Has optional features not implied by this being true.
     bool ext_EXT_custom_border_color = false;
     // Has optional features not implied by this being true.

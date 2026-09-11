@@ -46,6 +46,14 @@ namespace rex::graphics {
 
 class CommandProcessor;
 
+// iOS refuses GPU work from a backgrounded app: every vkQueueSubmit comes
+// back VK_ERROR_DEVICE_LOST with
+// kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted. That is not
+// a broken device and it resolves the moment the app is foreground again, so
+// the GPU layer needs to know which it is rather than counting failures.
+void SetAppForeground(bool foreground);
+bool IsAppForeground();
+
 class GraphicsSystem : public system::IGraphicsSystem {
  public:
   virtual ~GraphicsSystem();
@@ -73,6 +81,7 @@ class GraphicsSystem : public system::IGraphicsSystem {
 
   virtual void InitializeRingBuffer(uint32_t ptr, uint32_t size_log2);
   virtual void EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2);
+  virtual void SetSystemCommandBufferGpuIdentifierAddress(uint32_t ptr);
 
   virtual void SetInterruptCallback(uint32_t callback, uint32_t user_data);
   void DispatchInterruptCallback(uint32_t source, uint32_t cpu);

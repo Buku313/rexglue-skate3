@@ -362,6 +362,16 @@ void GraphicsSystem::Shutdown() {
   provider_.reset();
 }
 
+namespace {
+std::atomic<bool> g_app_foreground{true};
+}  // namespace
+
+void SetAppForeground(bool foreground) {
+  g_app_foreground.store(foreground, std::memory_order_relaxed);
+}
+
+bool IsAppForeground() { return g_app_foreground.load(std::memory_order_relaxed); }
+
 void GraphicsSystem::OnHostGpuLossFromAnyThread([[maybe_unused]] bool is_responsible) {
   // TODO(Triang3l): Somehow gain exclusive ownership of the Provider (may be
   // used by the command processor, the presenter, and possibly anything else,
@@ -445,6 +455,10 @@ void GraphicsSystem::InitializeRingBuffer(uint32_t ptr, uint32_t size_log2) {
 
 void GraphicsSystem::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2) {
   command_processor_->EnableReadPointerWriteBack(ptr, block_size_log2);
+}
+
+void GraphicsSystem::SetSystemCommandBufferGpuIdentifierAddress(uint32_t ptr) {
+  command_processor_->SetSystemCommandBufferGpuIdentifierAddress(ptr);
 }
 
 void GraphicsSystem::SetInterruptCallback(uint32_t callback, uint32_t user_data) {

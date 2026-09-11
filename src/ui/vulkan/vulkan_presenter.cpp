@@ -22,6 +22,7 @@
 
 #include <rex/assert.h>
 #include <rex/cvar.h>
+#include <rex/graphics/graphics_system.h>  // IsAppForeground, for SoftenDeviceLoss
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/platform.h>
@@ -47,6 +48,16 @@
 #include <rex/ui/surface_win.h>
 #endif
 
+REXCVAR_DEFINE_INT32(vulkan_max_frames_in_flight, 2, "UI/Vulkan",
+                     "How many paint submissions may be outstanding at once. Must stay "
+                     "BELOW the swapchain image count: a submission fence signals when the "
+                     "GPU finished rendering, not when the drawable was presented and "
+                     "returned to the pool, so allowing as many frames in flight as there "
+                     "are images lets the next acquire block forever on a drawable nothing "
+                     "will release. 3 restores the old behaviour.")
+    .range(1, 3)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(present_render_pass_clear, true, "UI/Presenter",
                     "Clear render pass during presentation");
 
@@ -70,6 +81,14 @@ REXCVAR_DEFINE_UINT32(vulkan_present_timing_interval, 120, "UI/Vulkan",
     .lifecycle(rex::cvar::Lifecycle::kHotReload)
     .debug_only();
 
+REXCVAR_DEFINE_INT32(vulkan_device_lost_soft_retries, 8, "UI/Vulkan",
+                     "Treat up to this many VK_ERROR_DEVICE_LOST results per 30 seconds as a "
+                     "dropped frame plus a swapchain rebuild instead of a fatal error. Meant for "
+                     "MoltenVK, which reports a lost device when its wait for a CAMetalDrawable "
+                     "times out. 0 keeps the loss fatal.")
+    .range(0, 64)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 namespace rex {
 namespace ui {
 namespace vulkan {
@@ -92,12 +111,27 @@ uint64_t ElapsedUs(std::chrono::steady_clock::time_point start,
   return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
 }
 
-void AccumulateAndMaybeLogPresentTiming(bool execute_ui_drawers, uint64_t acquire_us,
+// A clock read on the present path, but only when somebody is going to read the
+// answer. There are ten of these in PaintAndPresentImpl and they used to be
+// taken unconditionally, with the "is the breakdown switched on" test happening
+// afterwards inside the accumulator - so every player paid for an instrument
+// almost none of them would ever look at. Zero when off; the accumulator is
+// handed the same flag, so it never divides a real interval into a zero one.
+std::chrono::steady_clock::time_point TimingNow(bool enabled) {
+  return enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+}
+
+void AccumulateAndMaybeLogPresentTiming(bool enabled, bool execute_ui_drawers,
+                                        uint64_t acquire_us,
                                         uint64_t consume_and_record_us,
                                         uint64_t end_command_buffer_us, uint64_t submit_us,
                                         uint64_t present_us, uint64_t total_us) {
   static VulkanPresentTimingStats stats;
-  if (!REXCVAR_GET(vulkan_present_timing_log)) {
+  // The caller's flag, not a fresh REXCVAR_GET: if the cvar were flipped on
+  // partway through a present, the clocks for the earlier stages would still be
+  // the zero time point and this would accumulate a frame that appears to have
+  // taken decades.
+  if (!enabled) {
     stats = {};
     return;
   }
@@ -260,6 +294,9 @@ VulkanPresenter::~VulkanPresenter() {
   // and the vkQueuePresentKHR semaphore wait).
   // This will await completion of all paint submissions also.
   paint_context_.DestroySwapchainAndVulkanSurface();
+  // Anything still being held past a recreation goes now: the device is about
+  // to be torn down, so there is nothing left to fault against it.
+  DrainRetiredSwapchains(true);
 
   // Await completion of the usage of everything before destroying anything
   // (paint submission completion already awaited).
@@ -284,6 +321,12 @@ VulkanPresenter::~VulkanPresenter() {
     dfn.vkDestroySemaphore(device, retired_present_semaphore, nullptr);
   }
   paint_context_.retired_present_semaphores.clear();
+  for (const PaintContext::SwapchainFramebuffer& framebuffer :
+       paint_context_.retired_framebuffers) {
+    dfn.vkDestroyFramebuffer(device, framebuffer.framebuffer, nullptr);
+    dfn.vkDestroyImageView(device, framebuffer.image_view, nullptr);
+  }
+  paint_context_.retired_framebuffers.clear();
 
   if (paint_context_.swapchain_render_pass != VK_NULL_HANDLE) {
     dfn.vkDestroyRenderPass(device, paint_context_.swapchain_render_pass, nullptr);
@@ -832,7 +875,13 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
   // The retirement or destruction of the swapchain here will also cause
   // awaiting completion of the usage of the swapchain and the surface on the
   // GPU.
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
+  // Android: the ANativeWindow behind the SDL window is destroyed whenever the
+  // activity leaves the foreground and a NEW one is handed out on return. A
+  // VkSurfaceKHR is bound to one window for life, so a reconnect that reaches
+  // this point must always start from a fresh surface; reusing the old one
+  // fails forever with VK_ERROR_SURFACE_LOST_KHR - a black screen after Home.
+  //
   // Native macOS fullscreen transitions can reconfigure the CAMetalLayer behind
   // MoltenVK without making the existing VkSurface visibly recoverable. Rebind
   // from the layer instead of preserving the old surface through the transition.
@@ -847,10 +896,8 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
         vulkan_device_, paint_context_.vulkan_surface, new_surface_width, new_surface_height,
         old_swapchain, paint_context_.present_queue_family, new_swapchain_format,
         paint_context_.swapchain_extent, paint_context_.swapchain_is_fifo, surface_unusable);
-    // Destroy the old swapchain that may be retired now.
-    if (old_swapchain != VK_NULL_HANDLE) {
-      dfn.vkDestroySwapchainKHR(device, old_swapchain, nullptr);
-    }
+    // Held rather than destroyed here: see RetireSwapchain.
+    RetireSwapchain(old_swapchain);
     if (paint_context_.swapchain == VK_NULL_HANDLE) {
       // Couldn't create the swapchain for the existing surface - start over.
       paint_context_.DestroySwapchainAndVulkanSurface();
@@ -1152,8 +1199,14 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
   GuestOutputImageInstance& image_instance = guest_output_images_[mailbox_index];
   if (image_instance.image && (image_instance.image->extent().width != frontbuffer_width ||
                                image_instance.image->extent().height != frontbuffer_height)) {
-    guest_output_image_refresher_submission_tracker_.AwaitSubmissionCompletion(
-        image_instance.last_refresher_submission);
+    if (!guest_output_image_refresher_submission_tracker_.AwaitSubmissionCompletion(
+            image_instance.last_refresher_submission)) {
+      // Gave up on the fence - the GPU may still be reading this image. Keep
+      // it and skip the refresh; the next one retries.
+      REXLOG_WARN("VulkanPresenter: skipping a guest output refresh - submission {} never completed",
+                  image_instance.last_refresher_submission);
+      return false;
+    }
     image_instance.image.reset();
   }
   if (!image_instance.image) {
@@ -1468,6 +1521,29 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     swapchain_create_info.compositeAlpha =
         VkCompositeAlphaFlagBitsKHR(uint32_t(1) << composite_alpha_shift);
   }
+  // Which modes the surface OFFERED, not just the one picked. Diagnosing the
+  // iOS 30 fps stall came down to whether MoltenVK ever advertised anything
+  // but FIFO, and that had to be inferred from the selection order below plus
+  // two cvar defaults - three things that could each drift. Log the list so
+  // the next reader reads it instead of reconstructing it.
+  {
+    std::string offered;
+    for (VkPresentModeKHR mode : present_modes) {
+      const char* name = nullptr;
+      switch (mode) {
+        case VK_PRESENT_MODE_IMMEDIATE_KHR: name = "IMMEDIATE"; break;
+        case VK_PRESENT_MODE_MAILBOX_KHR: name = "MAILBOX"; break;
+        case VK_PRESENT_MODE_FIFO_KHR: name = "FIFO"; break;
+        case VK_PRESENT_MODE_FIFO_RELAXED_KHR: name = "FIFO_RELAXED"; break;
+        default: break;
+      }
+      if (!offered.empty()) {
+        offered += ", ";
+      }
+      offered += name ? std::string(name) : std::to_string(uint32_t(mode));
+    }
+    REXLOG_INFO("VulkanPresenter: surface offers present modes: {}", offered);
+  }
   // As presentation is usually controlled by the GPU command processor, it's
   // better to use modes that allow as quick acquisition as possible to avoid
   // interfering with GPU command processing, and also to allow tearing so
@@ -1505,10 +1581,11 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   }
   REXLOG_INFO(
       "VulkanPresenter: Created {}x{} swapchain with format {}, color space "
-      "{}, presentation mode {}",
+      "{}, presentation mode {}, minImageCount {} (surface min {} max {})",
       swapchain_create_info.imageExtent.width, swapchain_create_info.imageExtent.height,
       uint32_t(swapchain_create_info.imageFormat), uint32_t(swapchain_create_info.imageColorSpace),
-      uint32_t(swapchain_create_info.presentMode));
+      uint32_t(swapchain_create_info.presentMode), swapchain_create_info.minImageCount,
+      surface_capabilities.minImageCount, surface_capabilities.maxImageCount);
 
   present_queue_family_out = queue_family_index_present;
   image_format_out = swapchain_create_info.imageFormat;
@@ -1519,14 +1596,27 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
 }
 
 VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
+  // False means a fence never signalled and we stopped waiting rather than
+  // wedging the process. The GPU may still own everything that submission
+  // referenced, so nothing below may be destroyed - it is held instead.
+  bool all_submissions_completed = true;
   if (swapchain != VK_NULL_HANDLE) {
-    submission_tracker.AwaitAllSubmissionsCompletion();
+    all_submissions_completed = submission_tracker.AwaitAllSubmissionsCompletion();
   }
   const VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
-  for (const SwapchainFramebuffer& framebuffer : swapchain_framebuffers) {
-    dfn.vkDestroyFramebuffer(device, framebuffer.framebuffer, nullptr);
-    dfn.vkDestroyImageView(device, framebuffer.image_view, nullptr);
+  if (all_submissions_completed) {
+    for (const SwapchainFramebuffer& framebuffer : swapchain_framebuffers) {
+      dfn.vkDestroyFramebuffer(device, framebuffer.framebuffer, nullptr);
+      dfn.vkDestroyImageView(device, framebuffer.image_view, nullptr);
+    }
+  } else {
+    REXLOG_WARN(
+        "vulkan: retiring a swapchain whose submissions have not all completed - holding {} "
+        "framebuffers rather than destroying them, because the GPU may still be reading them.",
+        swapchain_framebuffers.size());
+    retired_framebuffers.insert(retired_framebuffers.end(), swapchain_framebuffers.begin(),
+                                swapchain_framebuffers.end());
   }
   swapchain_framebuffers.clear();
   // The retired swapchain may still have presents in flight, and
@@ -1637,16 +1727,162 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
   return true;
 }
 
+void VulkanPresenter::RetireSwapchain(VkSwapchainKHR swapchain) {
+  if (swapchain == VK_NULL_HANDLE) {
+    return;
+  }
+  // Held for a second of presents rather than the swapchain's own depth.
+  // Awaiting the submission fences does not cover this: they track the
+  // vkQueueSubmit that signalled them, not the presentation completion blocks
+  // Metal still has queued against these images - and there is no Vulkan wait
+  // that does. Those blocks capture the objects freed here, so one copied or
+  // run after the destroy faults on them. Recreations are rare and a swapchain
+  // held an extra second costs a few tens of MB, which is worth more than the
+  // crash it prevents.
+  retired_swapchains_.push_back(RetiredSwapchain{swapchain, 64});
+}
+
+void VulkanPresenter::DrainRetiredSwapchains(bool force) {
+  if (retired_swapchains_.empty()) {
+    return;
+  }
+  const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+  bool destroyed_any = false;
+  for (auto it = retired_swapchains_.begin(); it != retired_swapchains_.end();) {
+    if (!force && it->frames_remaining > 0) {
+      --it->frames_remaining;
+      ++it;
+      continue;
+    }
+    destroyed_any = true;
+    dfn.vkDestroySwapchainKHR(device, it->swapchain, nullptr);
+    it = retired_swapchains_.erase(it);
+  }
+}
+
+// Deliberately a second copy of the command processor's constant rather than a
+// shared one: rexui does not link rexgraphics, and a header dependency in that
+// direction for one integer is a worse trade than repeating it. Keep the two in
+// step - the reasoning for the value lives with the other one.
+constexpr int64_t kBackgroundDeviceLossGraceNs = 10'000'000'000;  // 10 s
+
+bool VulkanPresenter::SoftenDeviceLoss(const char* stage) {
+  // iOS refuses GPU work to a background app: every acquire and present comes
+  // back VK_ERROR_DEVICE_LOST with
+  // kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted, as fast as
+  // the loop can ask. That is not a lost device and it fixes itself on resume,
+  // so it must never be counted against a budget meant for the occasional
+  // CAMetalDrawable timeout - eight arrived inside 20 ms on an iPhone 13 mini
+  // and turned a routine app-switch into "Graphics device lost".
+  //
+  // The refusals also OUTLIVE the background state: work queued while away
+  // keeps failing for a few milliseconds after IsAppForeground() has flipped
+  // back. So once one is seen, keep forgiving for free until a frame actually
+  // presents - a success is the only signal that the GPU is really ours again,
+  // and it leaves the budget whole for a genuine loss later in the session.
+  // The command processor carries the same rule; see its SoftenDeviceLoss.
+  if (!rex::graphics::IsAppForeground()) {
+    background_device_loss_ns_.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                                     std::memory_order_relaxed);
+    static std::atomic<uint32_t> s_bg{0};
+    const uint32_t n = s_bg.fetch_add(1, std::memory_order_relaxed);
+    if (n < 4 || (n & (n - 1)) == 0) {
+      REXLOG_WARN(
+          "VulkanPresenter: {} reported a lost device while the app is in the "
+          "background (occurrence {}); iOS does not permit GPU work there - "
+          "dropping the frame and carrying on",
+          stage, n + 1);
+    }
+    return true;
+  }
+  const int64_t background_loss_ns = background_device_loss_ns_.load(std::memory_order_relaxed);
+  const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+  // Bounded, not "until a present succeeds": see the command processor's copy.
+  // Forgiving indefinitely would hide a real device loss behind a frozen
+  // screen instead of reporting it.
+  if (background_loss_ns != 0 &&
+      now_ns - background_loss_ns < kBackgroundDeviceLossGraceNs) {
+    static std::atomic<uint32_t> s_resume{0};
+    const uint32_t n = s_resume.fetch_add(1, std::memory_order_relaxed);
+    if (n < 4 || (n & (n - 1)) == 0) {
+      REXLOG_WARN(
+          "VulkanPresenter: {} reported a lost device just after the app "
+          "returned to the foreground (occurrence {}); this is the backlog of "
+          "work iOS refused while it was away - dropping the frame without "
+          "spending the soft-retry budget, until one presents",
+          stage, n + 1);
+    }
+    return true;
+  }
+  const int32_t budget = REXCVAR_GET(vulkan_device_lost_soft_retries);
+  if (budget <= 0) {
+    return false;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (soft_device_loss_window_start_ == std::chrono::steady_clock::time_point{} ||
+      now - soft_device_loss_window_start_ >= std::chrono::seconds(30)) {
+    soft_device_loss_window_start_ = now;
+    soft_device_loss_count_ = 0;
+  }
+  if (soft_device_loss_count_ >= uint32_t(budget)) {
+    REXLOG_ERROR(
+        "VulkanPresenter: {} reported a lost device {} times within 30s - past the soft-retry "
+        "budget, reporting it as a real device loss",
+        stage, soft_device_loss_count_);
+    return false;
+  }
+  ++soft_device_loss_count_;
+  REXLOG_WARN(
+      "VulkanPresenter: {} reported a lost device; dropping the frame ({} of {} allowed in this "
+      "30s window). On MoltenVK this is normally a CAMetalDrawable wait that timed out on a long "
+      "frame, not a dead device.",
+      stage, soft_device_loss_count_, budget);
+  return true;
+}
+
 Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_drawers) {
-  const auto timing_start = std::chrono::steady_clock::now();
+  const bool timing_on = REXCVAR_GET(vulkan_present_timing_log);
+  const auto timing_start = TimingNow(timing_on);
   // Begin the submission in place of the one not currently potentially used on
   // the GPU.
   uint64_t current_paint_submission_index =
       paint_context_.submission_tracker.GetCurrentSubmission();
   uint64_t paint_submission_count = uint64_t(paint_context_.submissions.size());
+  // Keep strictly fewer frames in flight than the swapchain has images.
+  //
+  // The submission fence says the GPU finished RENDERING; it does not say the
+  // drawable was presented and handed back to CAMetalLayer's pool - that
+  // happens later, in a presentation completion block on another thread. With
+  // three submissions against a three-image swapchain (which is the maximum
+  // the surface offers here) the pipeline can wrap around and ask for a fourth
+  // drawable while all three are still held, and getCAMetalDrawable then
+  // blocks - forever, since nothing else will release one.
+  //
+  // That is the hang: every dump of it shows the main thread parked in
+  // vkWaitForFences under PaintAndPresentImpl while a MoltenVK thread sits in
+  // getCAMetalDrawable. It explains the startup hangs and the hang coming back
+  // from suspend as the same bug, which is why neither had a trigger anyone
+  // could pin down. Leaving one image spare costs a little pipelining and
+  // cannot deadlock.
+  const uint64_t max_frames_in_flight =
+      uint64_t(std::max(1, REXCVAR_GET(vulkan_max_frames_in_flight)));
+  paint_submission_count = std::min(paint_submission_count, max_frames_in_flight);
   if (current_paint_submission_index >= paint_submission_count) {
-    paint_context_.submission_tracker.AwaitSubmissionCompletion(current_paint_submission_index -
-                                                                paint_submission_count);
+    if (!paint_context_.submission_tracker.AwaitSubmissionCompletion(
+            current_paint_submission_index - paint_submission_count)) {
+      // The fence never signalled and the wait gave up rather than hanging the
+      // process. The slot below is indexed modulo the in-flight depth, so
+      // proceeding would record into command buffers and reference objects the
+      // GPU may still be reading. Drop the frame; the connection is reported
+      // outdated so the swapchain is rebuilt, which is what releases a
+      // submission stuck on a drawable that never arrived.
+      REXLOG_WARN(
+          "VulkanPresenter: dropping the frame - submission {} never completed, so its slot "
+          "cannot be reused. Rebuilding the swapchain.",
+          current_paint_submission_index - paint_submission_count);
+      return PaintResult::kNotPresentedConnectionOutdated;
+    }
   }
   const PaintContext::Submission& paint_submission =
       *paint_context_.submissions[current_paint_submission_index % paint_submission_count];
@@ -1679,16 +1915,27 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
 
   VkSemaphore acquire_semaphore = paint_submission.acquire_semaphore();
   uint32_t swapchain_image_index;
-  const auto timing_acquire_start = std::chrono::steady_clock::now();
+  const auto timing_acquire_start = TimingNow(timing_on);
   VkResult acquire_result =
       dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_MAX, acquire_semaphore,
                                 VK_NULL_HANDLE, &swapchain_image_index);
-  const auto timing_acquire_end = std::chrono::steady_clock::now();
+  const auto timing_acquire_end = TimingNow(timing_on);
   switch (acquire_result) {
     case VK_SUCCESS:
     case VK_SUBOPTIMAL_KHR:
       break;
     case VK_ERROR_DEVICE_LOST:
+      // Just drop the frame. Nothing was acquired, so there is nothing to
+      // release and nothing to rebuild - and rebuilding is actively harmful:
+      // routing this through the outdated path tore the swapchain down while
+      // MoltenVK still held an in-flight drawable's completion block, which
+      // degraded it frame after frame and then faulted inside that block.
+      // A drawable wait that timed out is transient by definition, so the
+      // right response is to present nothing this frame and acquire again on
+      // the next one.
+      if (SoftenDeviceLoss("Acquiring the swapchain image")) {
+        return PaintResult::kNotPresented;
+      }
       REXLOG_ERROR(
           "VulkanPresenter: Failed to acquire the swapchain image as the "
           "device has been lost ({})",
@@ -1799,10 +2046,18 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
             }
           }
           // Await the completion of the usage of the old guest output image and
-          // its descriptors.
-          paint_context_.submission_tracker.AwaitSubmissionCompletion(
-              paint_context_.guest_output_image_paint_refs[guest_output_image_paint_ref_new_index]
-                  .first);
+          // its descriptors. If that wait gave up, the descriptors may still be
+          // in use by the GPU - overwriting them would be a real corruption, so
+          // drop the frame and rebuild instead.
+          if (!paint_context_.submission_tracker.AwaitSubmissionCompletion(
+                  paint_context_
+                      .guest_output_image_paint_refs[guest_output_image_paint_ref_new_index]
+                      .first)) {
+            REXLOG_WARN(
+                "VulkanPresenter: dropping the frame - cannot recycle a guest output paint "
+                "reference whose submission never completed");
+            return PaintResult::kNotPresentedConnectionOutdated;
+          }
         }
         guest_output_image_paint_ref_index = guest_output_image_paint_ref_new_index;
         // The actual submission index will be set if the image is actually
@@ -1849,8 +2104,13 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
             // Need to replace immediately as a new image with the requested
             // size is needed.
             if (intermediate_image_ptr_ref) {
-              paint_context_.submission_tracker.AwaitSubmissionCompletion(
-                  paint_context_.guest_output_intermediate_image_last_submission);
+              if (!paint_context_.submission_tracker.AwaitSubmissionCompletion(
+                      paint_context_.guest_output_intermediate_image_last_submission)) {
+                REXLOG_WARN(
+                    "VulkanPresenter: dropping the frame - cannot replace an intermediate image "
+                    "whose submission never completed");
+                return PaintResult::kNotPresentedConnectionOutdated;
+              }
               intermediate_image_ptr_ref.reset();
               util::DestroyAndNullHandle(dfn.vkDestroyFramebuffer, device,
                                          paint_context_.guest_output_intermediate_framebuffers[i]);
@@ -1942,8 +2202,13 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
           if (swapchain_effect_pipeline.swapchain_pipeline != VK_NULL_HANDLE &&
               swapchain_effect_pipeline.swapchain_format !=
                   paint_context_.swapchain_render_pass_format) {
-            paint_context_.submission_tracker.AwaitSubmissionCompletion(
-                paint_context_.guest_output_image_paint_last_submission);
+            if (!paint_context_.submission_tracker.AwaitSubmissionCompletion(
+                    paint_context_.guest_output_image_paint_last_submission)) {
+              REXLOG_WARN(
+                  "VulkanPresenter: dropping the frame - cannot destroy a pipeline whose "
+                  "submission never completed");
+              return PaintResult::kNotPresentedConnectionOutdated;
+            }
             util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
                                        swapchain_effect_pipeline.swapchain_pipeline);
             swapchain_effect_pipeline.swapchain_format = VK_FORMAT_UNDEFINED;
@@ -2271,9 +2536,9 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
 
   dfn.vkCmdEndRenderPass(draw_command_buffer);
 
-  const auto timing_end_command_buffer_start = std::chrono::steady_clock::now();
+  const auto timing_end_command_buffer_start = TimingNow(timing_on);
   dfn.vkEndCommandBuffer(draw_command_buffer);
-  const auto timing_end_command_buffer_end = std::chrono::steady_clock::now();
+  const auto timing_end_command_buffer_end = TimingNow(timing_on);
 
   VkPipelineStageFlags acquire_semaphore_wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
   VkCommandBuffer command_buffers[2];
@@ -2312,7 +2577,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   submit_info.pCommandBuffers = command_buffers;
   submit_info.signalSemaphoreCount = 1;
   submit_info.pSignalSemaphores = &present_semaphore;
-  const auto timing_submit_start = std::chrono::steady_clock::now();
+  const auto timing_submit_start = TimingNow(timing_on);
   {
     VulkanSubmissionTracker::FenceAcquisition fence_acqusition(
         paint_context_.submission_tracker.AcquireFenceToAdvanceSubmission());
@@ -2355,7 +2620,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       return PaintResult::kNotPresentedConnectionOutdated;
     }
   }
-  const auto timing_submit_end = std::chrono::steady_clock::now();
+  const auto timing_submit_end = TimingNow(timing_on);
 
   VkPresentInfoKHR present_info;
   present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -2367,26 +2632,38 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   present_info.pImageIndices = &swapchain_image_index;
   present_info.pResults = nullptr;
   VkResult present_result;
-  const auto timing_present_start = std::chrono::steady_clock::now();
+  const auto timing_present_start = TimingNow(timing_on);
   {
     const VulkanDevice::Queue::Acquisition queue_acquisition =
         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
     present_result = dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
   }
-  const auto timing_present_end = std::chrono::steady_clock::now();
+  const auto timing_present_end = TimingNow(timing_on);
   AccumulateAndMaybeLogPresentTiming(
-      execute_ui_drawers, ElapsedUs(timing_acquire_start, timing_acquire_end),
+      timing_on, execute_ui_drawers, ElapsedUs(timing_acquire_start, timing_acquire_end),
       ElapsedUs(timing_acquire_end, timing_submit_start),
       ElapsedUs(timing_end_command_buffer_start, timing_end_command_buffer_end),
       ElapsedUs(timing_submit_start, timing_submit_end),
       ElapsedUs(timing_present_start, timing_present_end),
       ElapsedUs(timing_start, timing_present_end));
+  DrainRetiredSwapchains(false);
   switch (present_result) {
     case VK_SUCCESS:
+      // A frame reached the screen, so the GPU is genuinely ours - stop
+      // forgiving device losses for free. See SoftenDeviceLoss.
+      background_device_loss_ns_.store(0, std::memory_order_relaxed);
       return PaintResult::kPresented;
     case VK_SUBOPTIMAL_KHR:
+      // Suboptimal still means the frame was presented - same signal.
+      background_device_loss_ns_.store(0, std::memory_order_relaxed);
       return PaintResult::kPresentedSuboptimal;
     case VK_ERROR_DEVICE_LOST:
+      // The image stays in the acquired state forever after this, which is
+      // exactly the situation the outdated path handles for a failed present:
+      // recreating the swapchain is what releases it.
+      if (SoftenDeviceLoss("Presenting the swapchain image")) {
+        return PaintResult::kNotPresentedConnectionOutdated;
+      }
       REXLOG_ERROR(
           "VulkanPresenter: Failed to present the swapchain image as the "
           "device has been lost ({})",

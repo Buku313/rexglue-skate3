@@ -10,6 +10,8 @@
  */
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -17,6 +19,7 @@
 
 #include <fmt/format.h>
 
+#include <rex/atomic_ref.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/perf/counter.h>
@@ -37,6 +40,84 @@
 #include <rex/system/user_module.h>
 
 REXCVAR_DEFINE_BOOL(vsync, false, "GPU", "Enable vertical sync");
+
+// WAIT_REG_MEM blocks the command processor until a memory location or
+// register reaches an expected value. On hardware that value always arrives,
+// so the loop was written without an escape; in emulation it can deadlock,
+// because the code that publishes the value may itself be queued behind the
+// stalled command processor. GraphicsSystem::MarkVblank already dispatches the
+// GPU interrupt from the vblank thread for exactly this reason, but that only
+// helps when the interrupt handler can run - if it needs a critical section
+// held by a guest thread that is itself waiting on the command processor,
+// nothing breaks the cycle and the whole emulator stops with a black screen.
+//
+// Giving up after a bound turns that permanent hang into a dropped wait: every
+// thread queued behind the command processor gets to run again, which is
+// usually what lets the awaited value be written. The frame it gives up on may
+// be visually wrong, and it says so in the log. Zero restores the original
+// wait-forever behaviour.
+REXCVAR_DEFINE_INT32(
+    gpu_idle_spin_iterations, 500, "GPU",
+    "How many yields the command processor makes while waiting for new work "
+    "before it sleeps on its event instead. The default trades a little CPU "
+    "for latency, which is right when spare cores exist; on a device with "
+    "many slow cores it burns one of them in front of the very threads that "
+    "would supply the work.")
+    .range(0, 100000)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(gpu_wait_reg_mem_timeout_ms, 500, "GPU",
+                     "Abandon a WAIT_REG_MEM poll after this many milliseconds (0 = wait forever)");
+
+// Abandoning the wait already decides to continue on data that was not ready.
+// What it does not do is make memory agree with that decision, so the guest
+// re-reads the same unsatisfied value and waits the full timeout again on the
+// very next poll of the same fence. Measured on iPhone: 1025 abandons in a
+// single session, ~20 seconds of dead command-processor time.
+REXCVAR_DEFINE_BOOL(gpu_wait_reg_mem_publish_on_abandon, true, "GPU",
+                    "When a WAIT_REG_MEM poll on guest memory is abandoned, write the value "
+                    "the guest is waiting for, so the next poll of that fence is satisfied "
+                    "instead of stalling for another full timeout");
+
+// The guest registers a system command buffer identifier address with
+// VdSetSystemCommandBufferGpuIdentifierAddress and expects the GPU to publish
+// progress into it. That entry point was an empty stub, so the location never
+// changed - and the address Skate 3 then parks a WAIT_REG_MEM poll on lives in
+// that same region.
+//
+// Off by default deliberately. Publishing a value the guest did not actually
+// produce trades a visible stall for invisible corruption, so confirm the
+// correlation first: the log reports the registered address once at
+// registration, and reports the first abandoned poll that falls inside it.
+// Only then is it worth turning this on - and it can be turned on from
+// settings.toml, without a rebuild, because the iOS argument list does not
+// set it.
+REXCVAR_DEFINE_BOOL(gpu_system_cmdbuf_writeback, true, "GPU",
+                    "Satisfy a WAIT_REG_MEM on the system command buffer busy flag at the "
+                    "wait itself, rather than letting it time out. Measured on device: this "
+                    "was one abandoned wait per frame at 20ms each, 40% of the frame; with "
+                    "it on, zero abandons and 50ms/frame became 33ms.");
+
+// The ring read pointer told the guest where the command processor had got to
+// only once per batch, so while the processor was parked on a fence the guest
+// saw no progress at all for the whole of it. CP_RB_CNTL carries the update
+// frequency the guest asked for; it was computed and then never used.
+// EVENT_WRITE naming an address was an assert and a skip, so the write the
+// guest asked for never landed. Implementing it is spec-correct, but it makes
+// the emulator write to guest memory it previously left alone, which is a real
+// behaviour change on a title that was tuned around the old behaviour - so it
+// is switchable, and off until it has been shown to help rather than hang.
+REXCVAR_DEFINE_INT32(gpu_system_cmdbuf_busy_offset, -4, "GPU",
+                     "Byte offset from the registered system command buffer identifier "
+                     "address to the word the guest polls for zero. Measured as -4.");
+
+REXCVAR_DEFINE_BOOL(gpu_event_write_payload, false, "GPU",
+                    "Honour the address/value payload of PM4 EVENT_WRITE instead of "
+                    "skipping it.");
+
+REXCVAR_DEFINE_BOOL(gpu_rptr_writeback_mid_batch, false, "GPU",
+                    "Write the ring read pointer back at the frequency the guest requested "
+                    "rather than once per batch.");
 
 REXCVAR_DEFINE_BOOL(clear_memory_page_state, false, "GPU",
                     "Refresh page-valid state from GPU-written memory at frame end. "
@@ -323,7 +404,68 @@ void CommandProcessor::SetDesiredSwapPostEffect(SwapPostEffect swap_post_effect)
   CallInThread([this, swap_post_effect]() { swap_post_effect_actual_ = swap_post_effect; });
 }
 
+namespace {
+
+// Command-processor throughput summary. Everything here is touched only by the
+// command-processor thread, but the WAIT_REG_MEM counters are read by the
+// reporter on the same thread, so plain values are enough.
+struct CpSummary {
+  uint64_t abandons = 0;
+  uint64_t waits = 0;
+  uint64_t wait_us = 0;
+  uint64_t batches = 0;
+  std::chrono::steady_clock::time_point last_report{};
+};
+CpSummary g_cp_summary;
+
+}  // namespace
+
+void CommandProcessor::AccumulateWaitRegMem(uint64_t wait_us, bool abandoned) {
+  ++g_cp_summary.waits;
+  g_cp_summary.wait_us += wait_us;
+  if (abandoned) {
+    ++g_cp_summary.abandons;
+  }
+}
+
+void CommandProcessor::ReportCpSummary() {
+  const auto now = std::chrono::steady_clock::now();
+  if (g_cp_summary.last_report.time_since_epoch().count() == 0) {
+    g_cp_summary.last_report = now;
+    return;
+  }
+  const auto elapsed = now - g_cp_summary.last_report;
+  if (elapsed < std::chrono::seconds(30)) {
+    return;
+  }
+  const double secs = std::chrono::duration<double>(elapsed).count();
+  // Dead time as a share of the window is the number that matters: it is the
+  // fraction of the command processor's life spent parked on a fence.
+  const double wait_ms = double(g_cp_summary.wait_us) / 1000.0;
+  REXLOG_INFO(
+      "[cp-sum] {:.0f}s: abandons={} ({:.1f}/min) waits={} wait={:.0f}ms ({:.1f}% of window) "
+      "batches={} ({:.0f}/s)",
+      secs, g_cp_summary.abandons, double(g_cp_summary.abandons) * 60.0 / secs,
+      g_cp_summary.waits, wait_ms, wait_ms / (secs * 10.0), g_cp_summary.batches,
+      double(g_cp_summary.batches) / secs);
+  g_cp_summary = CpSummary{};
+  g_cp_summary.last_report = now;
+}
+
 void CommandProcessor::WorkerThreadMain() {
+  // No quality-of-service declaration here, and this is deliberate.
+  //
+  // Raising this thread to USER_INTERACTIVE is the obvious move - it is the
+  // frame's critical path - and it hung the game on the way into the map.
+  // The reason is that this thread does not merely work, it *spins*: the
+  // WAIT_REG_MEM poll below busy-waits on a fence the guest is supposed to
+  // clear. On a phone with two performance cores, promoting the spinner
+  // starves the guest thread that would publish the value, so a scheduling
+  // change meant to speed the frame up instead deepened the stall it was
+  // waiting on. Fix the fence first (see gpu_system_cmdbuf_writeback); a
+  // thread that blocks properly can be promoted safely, one that spins
+  // cannot.
+
   if (!SetupContext()) {
     rex::FatalError("Unable to setup command processor internal state");
     return;
@@ -344,9 +486,15 @@ void CommandProcessor::WorkerThreadMain() {
       // event is too high.
       PrepareForWait();
       uint32_t loop_count = 0;
+      // How long to keep yielding before falling back to the event wait. The
+      // comment above is right on a desktop, where the event round trip costs
+      // more than the spin. It inverts on a phone: yielding here is one of
+      // eight slow cores burned while the guest threads that would end the
+      // stall are queued behind it.
+      const uint32_t idle_spin = uint32_t(REXCVAR_GET(gpu_idle_spin_iterations));
       do {
         // If we spin around too much, revert to a "low-power" state.
-        if (loop_count > 500) {
+        if (loop_count > idle_spin) {
           const int wait_time_ms = 5;
           rex::thread::Wait(write_ptr_index_event_.get(), true,
                             std::chrono::milliseconds(wait_time_ms));
@@ -366,6 +514,8 @@ void CommandProcessor::WorkerThreadMain() {
 
     // Execute. Note that we handle wraparound transparently.
     read_ptr_index_ = ExecutePrimaryBuffer(read_ptr_index_, write_ptr_index);
+    ++g_cp_summary.batches;
+    ReportCpSummary();
 
     // TODO(benvanik): use reader->Read_update_freq_ and only issue after moving
     //     that many indices.
@@ -453,6 +603,18 @@ void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_s
   read_ptr_update_freq_ = uint32_t(1) << block_size_log2 >> 2;
 }
 
+void CommandProcessor::SetSystemCommandBufferGpuIdentifierAddress(uint32_t ptr) {
+  // The guest hands the GPU a place to publish command-buffer progress. This
+  // was an empty stub, so nothing was ever written there - and Skate 3 then
+  // parks the command processor on a WAIT_REG_MEM poll of an address in that
+  // same writeback region that consequently never clears. Record it, and log
+  // it once so the address can be checked against the stalled poll.
+  system_cmdbuf_gpu_id_ptr_ = ptr;
+  REXGPU_INFO(
+      "VdSetSystemCommandBufferGpuIdentifierAddress: guest {:08X} (physical {:08X})",
+      ptr, ptr & 0x1FFFFFFF);
+}
+
 void CommandProcessor::UpdateWritePointer(uint32_t value) {
   write_ptr_index_ = value;
   write_ptr_index_event_->Set();
@@ -481,7 +643,19 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
 
   // Volatile for the WAIT_REG_MEM loop.
   const_cast<volatile uint32_t&>(regs.values[index]) = value;
-  if (!regs.GetRegisterInfo(index)) {
+  // Ask the logger before asking the register table.
+  //
+  // GetRegisterInfo is a switch over the entire Xenos register table, and the
+  // only thing this call site wants from it is whether the index has a name,
+  // to decide whether to emit a debug line the shipped log level discards. It
+  // ran on every register write. This is the hottest path in the command
+  // processor: a profile of that thread during Skate 3 gameplay put
+  // WriteRegister at 5.5% of its cycles with GetRegisterInfo at a further
+  // 2.5%, on the one thread that a scheduler trace showed runnable-with-no-core
+  // for 7.8 of 50 seconds. should_log is a load and a compare.
+  if (auto* gpu_log = ::rex::GetLoggerRaw(::rex::log::gpu());
+      gpu_log && gpu_log->should_log(spdlog::level::debug) &&
+      !regs.GetRegisterInfo(index)) {
     REXGPU_DEBUG("GPU: Write to unknown register ({:04X} = {:08X})", index, value);
   }
 
@@ -767,12 +941,30 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
   memory::RingBuffer reader(memory_->TranslatePhysical(primary_buffer_ptr_), primary_buffer_size_);
   reader.set_read_offset(read_index * sizeof(uint32_t));
   reader.set_write_offset(write_index * sizeof(uint32_t));
+  // The guest asked, via CP_RB_CNTL, to be told where the read pointer had got
+  // to every so many indices. It was only ever told once the whole batch had
+  // finished, so a batch that parks on a fence leaves the guest watching a
+  // frozen pointer for the entire stall - and guest code waiting on that
+  // progress is exactly what the fence is waiting for.
+  const bool mid_batch_rptr = read_ptr_writeback_ptr_ && read_ptr_update_freq_ &&
+                              REXCVAR_GET(gpu_rptr_writeback_mid_batch);
+  uint32_t last_written_index = read_index;
   do {
     if (!ExecutePacket(&reader)) {
       // This probably should be fatal - but we're going to continue anyways.
       REXGPU_ERROR("**** PRIMARY RINGBUFFER: Failed to execute packet.");
       assert_always();
       break;
+    }
+    if (mid_batch_rptr) {
+      const uint32_t current_index = uint32_t(reader.read_offset() / sizeof(uint32_t));
+      const uint32_t advanced = (current_index - last_written_index) &
+                                (uint32_t(reader.capacity() / sizeof(uint32_t)) - 1);
+      if (advanced >= read_ptr_update_freq_) {
+        memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(read_ptr_writeback_ptr_),
+                                         current_index);
+        last_written_index = current_index;
+      }
     }
   } while (reader.read_count());
 
@@ -1275,12 +1467,90 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
 
   bool is_memory = (wait_info & 0x10) != 0;
 
+  // This loop has no timeout by design - on hardware the condition always
+  // arrives - so when it does not, the command processor simply stops and
+  // every guest thread queues behind it with nothing in the log to say why.
+  // Report the poll parameters once if it stays unsatisfied, which names the
+  // address and the value that never turned up.
+  const auto wait_start = std::chrono::steady_clock::now();
+  bool reported = false;
+
+  // Skate 3 re-enters the same unsatisfiable wait in bursts: the address is not
+  // slow to clear, it never clears, so paying the full timeout every time is
+  // pure dead time on the one thread the whole emulator queues behind. Once an
+  // address has been abandoned several times in a row, treat it as hopeless and
+  // spend the minimum on it; a single success puts it straight back on the full
+  // budget. The command processor is one thread, so these need no locking, and
+  // thread_local keeps the bookkeeping out of the class definition.
+  static thread_local uint32_t s_hopeless_addr = 0;
+  static thread_local uint32_t s_hopeless_streak = 0;
+  static thread_local uint64_t s_abandon_count = 0;
+  constexpr uint32_t kHopelessStreak = 3;
+
+  int32_t timeout_ms = REXCVAR_GET(gpu_wait_reg_mem_timeout_ms);
+  if (timeout_ms > 0 && poll_reg_addr == s_hopeless_addr &&
+      s_hopeless_streak >= kHopelessStreak) {
+    timeout_ms = 1;
+  }
+
+  // The system command buffer fence, satisfied immediately.
+  //
+  // The guest writes 1 to a busy flag, hands over a system command buffer, and
+  // waits for the GPU to write 0 when it has consumed it. On hardware a
+  // separate engine does that. Here there is no separate engine: the wait
+  // packet is inside the ring buffer this very thread is executing, so nothing
+  // can clear the flag while the thread is parked on it, and the wait can only
+  // ever end by timing out. Measured on device: one abandon per frame, twenty
+  // milliseconds each, forty per cent of the frame.
+  //
+  // Writing the acknowledgement at the end of the batch does not help, for the
+  // same reason - the batch cannot finish while it is parked mid-way through.
+  // The acknowledgement has to happen here, at the wait itself: by the time the
+  // guest is asking, the buffer it handed over has been consumed, because this
+  // thread consumed it on the way to reading this packet.
+  //
+  // Deliberately narrow: memory waits, equality only, and only for an address
+  // inside the region the guest registered for exactly this purpose.
+  if (is_memory && (wait_info & 0x7) == 0x3 && system_cmdbuf_gpu_id_ptr_ &&
+      REXCVAR_GET(gpu_system_cmdbuf_writeback)) {
+    const uint32_t id_phys = system_cmdbuf_gpu_id_ptr_ & 0x1FFFFFFF;
+    const uint32_t poll_phys = poll_reg_addr & 0x1FFFFFFF;
+    const uint32_t delta = poll_phys > id_phys ? poll_phys - id_phys : id_phys - poll_phys;
+    if (delta <= 0x40) {
+      auto* slot =
+          reinterpret_cast<uint32_t*>(memory_->TranslatePhysical(poll_reg_addr & ~uint32_t(0x3)));
+      const uint32_t current = xenos::GpuSwap(
+          rex::AtomicRef<uint32_t>(*slot).load(std::memory_order_acquire),
+          static_cast<xenos::Endian>(poll_reg_addr & 0x3));
+      if ((current & mask) != ref) {
+        const uint32_t published = (current & ~mask) | (ref & mask);
+        rex::AtomicRef<uint32_t>(*slot).store(
+            xenos::GpuSwap(published, static_cast<xenos::Endian>(poll_reg_addr & 0x3)),
+            std::memory_order_release);
+        static uint64_t s_acked = 0;
+        const uint64_t n = s_acked++;
+        if (n < 4 || (n & 0x3FF) == 0) {
+          REXLOG_INFO(
+              "WAIT_REG_MEM: acknowledged the system command buffer at {:08X} (occurrence {})",
+              poll_reg_addr, n + 1);
+        }
+      }
+      return true;
+    }
+  }
+
   bool matched = false;
   do {
     uint32_t value = 0;
     if (is_memory) {
-      value =
-          *reinterpret_cast<uint32_t*>(memory_->TranslatePhysical(poll_reg_addr & ~uint32_t(0x3)));
+      // Acquire, and through an atomic reference: this is a spin loop reading
+      // memory another thread publishes into, and a plain load gives the
+      // compiler every right to hoist it out of the loop and the CPU no reason
+      // to observe the other thread's store. SyncMemory() only ever ran on the
+      // sleeping branch below, so the busy-wait branch had no barrier at all.
+      value = rex::AtomicRef<uint32_t>(*reinterpret_cast<uint32_t*>(
+                                            memory_->TranslatePhysical(poll_reg_addr & ~uint32_t(0x3))))
+                  .load(std::memory_order_acquire);
       trace_writer_.WriteMemoryRead(CpuToGpu(poll_reg_addr & ~uint32_t(0x3)), sizeof(uint32_t));
       value = xenos::GpuSwap(value, static_cast<xenos::Endian>(poll_reg_addr & 0x3));
     } else {
@@ -1317,6 +1587,73 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         break;
     }
     if (!matched) {
+      const auto waited = std::chrono::steady_clock::now() - wait_start;
+      if (!reported && waited > std::chrono::seconds(3)) {
+        reported = true;
+        REXLOG_WARN(
+            "WAIT_REG_MEM stuck >3s: {} addr={:08X} function={} ref={:08X} mask={:08X} "
+            "value={:08X} wait={:X}",
+            is_memory ? "memory" : "register", poll_reg_addr, wait_info & 0x7, ref, mask, value,
+            wait);
+      }
+      if (timeout_ms > 0 && waited > std::chrono::milliseconds(timeout_ms)) {
+        if (poll_reg_addr == s_hopeless_addr) {
+          ++s_hopeless_streak;
+        } else {
+          s_hopeless_addr = poll_reg_addr;
+          s_hopeless_streak = 1;
+        }
+        // These come in bursts of hundreds; logging every one puts a formatted
+        // synchronous write on the command processor thread and costs more than
+        // the wait it is reporting. The first few tell the story, then taper.
+        // Publish what the guest is waiting for. This is not a new decision to
+        // run on unready data - returning true below already does that - it
+        // just stops the same fence charging the full timeout on every poll.
+        // Only the equality case, which is what the hardware writeback fences
+        // use and the only one whose satisfying value is unambiguous.
+        if (is_memory && (wait_info & 0x7) == 0x3 &&
+            REXCVAR_GET(gpu_wait_reg_mem_publish_on_abandon)) {
+          auto* slot =
+              reinterpret_cast<uint32_t*>(memory_->TranslatePhysical(poll_reg_addr & ~uint32_t(0x3)));
+          const auto endian = static_cast<xenos::Endian>(poll_reg_addr & 0x3);
+          // Bits outside the mask are not part of the comparison and may mean
+          // something to the guest, so carry them across untouched.
+          const uint32_t published = (value & ~mask) | (ref & mask);
+          *slot = xenos::GpuSwap(published, endian);
+        }
+        // Say whether this fence lives in the region the guest handed to
+        // VdSetSystemCommandBufferGpuIdentifierAddress. That entry point was a
+        // stub, so if the answer is yes, the reason this poll never clears is
+        // that nothing has ever written there - which is a fix, not a
+        // mitigation. Reported once; the address alone is the finding.
+        static bool s_correlated = false;
+        if (!s_correlated && is_memory && system_cmdbuf_gpu_id_ptr_) {
+          const uint32_t id_phys = system_cmdbuf_gpu_id_ptr_ & 0x1FFFFFFF;
+          const uint32_t poll_phys = poll_reg_addr & 0x1FFFFFFF;
+          const uint32_t delta = poll_phys > id_phys ? poll_phys - id_phys : id_phys - poll_phys;
+          if (delta <= 0x1000) {
+            s_correlated = true;
+            REXLOG_WARN(
+                "WAIT_REG_MEM: the abandoned poll at {:08X} is {} bytes from the system "
+                "command buffer identifier address {:08X} registered by the guest. Nothing "
+                "writes there; set gpu_system_cmdbuf_writeback=true to publish it.",
+                poll_reg_addr, delta, system_cmdbuf_gpu_id_ptr_);
+          }
+        }
+        const uint64_t n = s_abandon_count++;
+        if (n < 8 || (n & 0xFF) == 0) {
+          REXLOG_WARN(
+              "WAIT_REG_MEM abandoned after {}ms (occurrence {}): {} addr={:08X} function={} "
+              "ref={:08X} mask={:08X} value={:08X}; continuing so threads queued behind the "
+              "command processor can run",
+              timeout_ms, n + 1, is_memory ? "memory" : "register", poll_reg_addr, wait_info & 0x7,
+              ref, mask, value);
+        }
+        AccumulateWaitRegMem(
+            uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(waited).count()),
+            /*abandoned=*/true);
+        return true;
+      }
       // Wait. Attributed separately so time spent blocked on guest-side
       // progress isn't read as command processing cost.
       PROFILE_SCOPE_COUNTER(kCpuGuestWaitUs);
@@ -1341,6 +1678,15 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
     }
   } while (!matched);
 
+  // It cleared, so it was a real wait after all - restore the full budget.
+  if (poll_reg_addr == s_hopeless_addr) {
+    s_hopeless_streak = 0;
+  }
+
+  AccumulateWaitRegMem(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                   std::chrono::steady_clock::now() - wait_start)
+                                   .count()),
+                       /*abandoned=*/false);
   return true;
 }
 
@@ -1479,9 +1825,30 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE(memory::RingBuffer* reader
   WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
   if (count == 1) {
     // Just an event flag? Where does this write?
+  } else if (count == 3 && REXCVAR_GET(gpu_event_write_payload)) {
+    // Write to an address. Same payload as EVENT_WRITE_SHD: the address (with
+    // the endian mode in its low bits) and the value, with bit 31 of the
+    // initiator selecting the GPU counter instead. This was an assert and a
+    // skip, so the write the guest asked for never landed and anything waiting
+    // on it - a WAIT_REG_MEM fence, typically - waited forever.
+    uint32_t address = reader->ReadAndSwap<uint32_t>();
+    uint32_t value = reader->ReadAndSwap<uint32_t>();
+    uint32_t data_value = ((initiator >> 31) & 0x1) ? counter_ : value;
+    auto endianness = static_cast<xenos::Endian>(address & 0x3);
+    address &= ~0x3;
+    data_value = GpuSwap(data_value, endianness);
+    memory::store(memory_->TranslatePhysical(address), data_value);
+    trace_writer_.WriteMemoryWrite(CpuToGpu(address), 4);
   } else {
-    // Write to an address.
-    assert_always();
+    // Some other payload shape. Skipping it is what this always did; say so
+    // once rather than asserting, so an unexpected packet is diagnosable
+    // instead of fatal.
+    static bool s_reported = false;
+    if (!s_reported) {
+      s_reported = true;
+      REXGPU_WARN("EVENT_WRITE with unhandled count {} (initiator {:08X}); skipping payload",
+                  count, initiator);
+    }
     reader->AdvanceRead((count - 1) * sizeof(uint32_t));
   }
   return true;

@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -149,6 +151,45 @@ class VulkanPresenter final : public Presenter {
   PaintResult PaintAndPresentImpl(bool execute_ui_drawers) override;
 
  private:
+  // MoltenVK reports VK_ERROR_DEVICE_LOST when its wait for a CAMetalDrawable
+  // expires, which on a loaded frame is a missed deadline rather than a lost
+  // device - and the default handling of a lost device is to abort the process.
+  // SoftenDeviceLoss converts a bounded number of them per window into
+  // "swapchain went outdated", which drops the frame and rebuilds the
+  // swapchain through the path that already exists for resizes. Returns true if
+  // this loss was absorbed. Past the budget the real loss reporting stands, so
+  // a genuinely dead device still gets diagnosed instead of spinning.
+  bool SoftenDeviceLoss(const char* stage);
+
+  // A retired swapchain cannot be destroyed the moment it is replaced.
+  // vkQueuePresentKHR gives no host-visible signal for a present completing,
+  // so its images may still be referenced by a presentation-completion block
+  // Metal has yet to run - destroying the swapchain frees them underneath it,
+  // and the block then faults on a dangling object. Retired swapchains are
+  // held for a few frames instead and destroyed once nothing can still be
+  // referring to them.
+  struct RetiredSwapchain {
+    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+    uint32_t frames_remaining = 0;
+  };
+  std::vector<RetiredSwapchain> retired_swapchains_;
+  void RetireSwapchain(VkSwapchainKHR swapchain);
+  void DrainRetiredSwapchains(bool force);
+
+  uint32_t soft_device_loss_count_ = 0;
+  std::chrono::steady_clock::time_point soft_device_loss_window_start_{};
+  // Set when a device loss arrives while the app is in the background, cleared
+  // by the next frame that actually presents. While it is set, losses are
+  // forgiven WITHOUT spending the budget above: the work iOS refused while the
+  // app was away keeps failing for a few milliseconds after the foreground flag
+  // has already flipped back, and charging that burst to a budget sized for
+  // occasional drawable timeouts is what killed the app on resume. See
+  // SoftenDeviceLoss.
+  // See VulkanCommandProcessor's field of the same name: nanoseconds on the
+  // steady clock of the last background device loss, 0 when none is
+  // outstanding, and bounded so a genuinely dead device is still reported.
+  std::atomic<int64_t> background_device_loss_ns_{0};
+
   // Usable for both the guest output image itself and for intermediate images.
   class GuestOutputImage {
    public:
@@ -443,6 +484,14 @@ class VulkanPresenter final : public Presenter {
     // after all submissions have completed and the swapchain releasing them
     // has been destroyed.
     std::vector<VkSemaphore> retired_present_semaphores;
+    // Framebuffers and image views from a swapchain that was retired while a
+    // submission fence had NOT signalled - see the give-up path in
+    // VulkanSubmissionTracker::AwaitSubmissionCompletion. The GPU may still be
+    // reading them, and there is no signal left that would say when it stops,
+    // so they are held to the end of the presenter's life rather than
+    // destroyed. Only the bounded-wait timeout puts anything here, so it stays
+    // empty in every healthy run.
+    std::vector<SwapchainFramebuffer> retired_framebuffers;
   };
 
   explicit VulkanPresenter(HostGpuLossCallback host_gpu_loss_callback,

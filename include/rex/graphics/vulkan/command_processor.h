@@ -11,6 +11,8 @@
  */
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <climits>
 #include <cstdint>
 #include <deque>
@@ -536,7 +538,33 @@ class VulkanCommandProcessor : public CommandProcessor {
                                          const VkDescriptorImageInfo* sampler_image_info,
                                          VkWriteDescriptorSet* descriptor_set_writes_out);
 
+  // Latching this stops every future submission (BeginSubmission returns
+  // false) for the rest of the process: the guest then blocks forever waiting
+  // on GPU progress that can never arrive, which reads to a player as a black
+  // screen with the audio still playing. On MoltenVK a VK_ERROR_DEVICE_LOST is
+  // usually a CAMetalDrawable wait that timed out rather than a dead GPU -
+  // VulkanPresenter::SoftenDeviceLoss says so and drops the frame instead - so
+  // the same budget is applied here before the latch is allowed to stick.
   bool device_lost_ = false;
+  std::chrono::steady_clock::time_point soft_device_loss_window_start_{};
+  uint32_t soft_device_loss_count_ = 0;
+  // Set the moment a device loss is seen while the app is in the background,
+  // cleared by the next submission that actually succeeds. While it is set, a
+  // loss is softened WITHOUT spending the foreground budget: iOS refuses GPU
+  // work to a background app and the refusals already queued keep arriving for
+  // a few milliseconds after the app is foreground again, so charging them to
+  // the foreground budget exhausted all 8 of it in 20 ms and killed the app on
+  // resume. See SoftenDeviceLoss.
+  // Nanoseconds on the steady clock of the last device loss seen while the app
+  // was in the background, or 0. NOT a plain flag: forgiving for free until a
+  // submission succeeds would never end if the device is GENUINELY lost, and a
+  // permanently black screen is a worse failure than an honest abort - that was
+  // the bug the device_lost_ latch used to cause. A window instead, generous
+  // against the 20 ms the real race takes and short against a session.
+  std::atomic<int64_t> background_device_loss_ns_{0};
+  // Returns true when this loss should be treated as transient (drop the work
+  // and carry on) rather than latching device_lost_.
+  bool SoftenDeviceLoss(const char* stage);
 
   bool cache_clear_requested_ = false;
 
