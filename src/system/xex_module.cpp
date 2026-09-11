@@ -74,6 +74,17 @@ std::string DumpSafeModuleName(std::string_view name) {
   return safe.empty() ? "module" : safe;
 }
 
+// Match Andrew Nakas's Android loader fingerprints so diagnostic reports can
+// compare the assembled image across devices before any guest code runs.
+uint64_t FingerprintImage(const uint8_t* p, size_t n) {
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < n; ++i) {
+    h ^= p[i];
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
 void MaybeDumpLoadedXexImage(const XexModule& module) {
   const char* dump_dir_value = std::getenv("REXGLUE_DUMP_XEX_IMAGE_DIR");
   if (!dump_dir_value || !*dump_dir_value) {
@@ -488,6 +499,9 @@ int XexModule::ApplyPatch(XexModule* module) {
     xex2_version source_ver, target_ver;
     source_ver = patch_header->source_version();
     target_ver = patch_header->target_version();
+    REXLOG_WARN("XEX image {:08X}: patched, fingerprint {:016X}", module->base_address_,
+                FingerprintImage(memory()->TranslateVirtual(module->base_address_),
+                                 module->image_size()));
     REXLOG_INFO(
         "XEX patch applied successfully: base version: {}.{}.{}.{}, new "
         "version: {}.{}.{}.{}",
@@ -780,6 +794,10 @@ int XexModule::ReadImageCompressed(const void* xex_addr, size_t xex_length) {
       // Decompress into XEX base
       result_code = lzx_decompress(compress_buffer, d - compress_buffer, buffer, uncompressed_size,
                                    compression_info->normal.window_size, nullptr, 0);
+      if (!result_code) {
+        REXLOG_WARN("XEX image {:08X}: base decompressed, {:08X} bytes, fingerprint {:016X}",
+                    base_address_, uncompressed_size, FingerprintImage(buffer, uncompressed_size));
+      }
     } else {
       REXLOG_ERROR("Unable to allocate XEX memory at {:08X}-{:08X}.", base_address_,
                    uncompressed_size);
