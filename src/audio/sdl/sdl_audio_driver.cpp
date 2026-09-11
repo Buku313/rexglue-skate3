@@ -13,6 +13,9 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
 #include <string>
 
 #include <rex/assert.h>
@@ -37,8 +40,10 @@ REXCVAR_DEFINE_BOOL(audio_realtime_credit_pacing, true, "Audio",
 
 #if defined(__ANDROID__)
 constexpr bool kDefaultAudioStats = true;
+constexpr int32_t kDefaultAudioChannels = 2;
 #else
 constexpr bool kDefaultAudioStats = false;
+constexpr int32_t kDefaultAudioChannels = 0;
 #endif
 
 REXCVAR_DEFINE_BOOL(audio_stats, kDefaultAudioStats, "Audio",
@@ -48,11 +53,41 @@ REXCVAR_DEFINE_BOOL(audio_stats, kDefaultAudioStats, "Audio",
                     "crackling audio reports.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_INT32(audio_device_channels, kDefaultAudioChannels, "Audio",
+                     "Channel count to open the audio device with (0 = ask the device, "
+                     "2 = force stereo and do the 5.1 fold ourselves, 6 = force 5.1). "
+                     "SDL clamps the device to at least the requested channel count, and "
+                     "the iOS backend deliberately never adjusts it, so 'ask the device' "
+                     "always answers 6 there - the built-in stereo fold is then left to "
+                     "CoreAudio on an untested route. Force 2 to take our own downmix.")
+    .range(0, 6);
+
 REXCVAR_DEFINE_INT32(audio_device_sample_frames, 0, "Audio",
                      "Requested audio device buffer size in sample frames (0 = backend default). "
                      "Larger values (e.g. 1024 or 2048) add latency but tolerate scheduling "
                      "hiccups better - try this against crackling, especially on Linux.")
     .range(0, 8192);
+
+// Defined in src/core/logging.cpp; used to place a relative dump next to the
+// log, which is the one directory known to be writable on every platform.
+REXCVAR_DECLARE(std::string, log_file);
+
+REXCVAR_DEFINE_STRING(
+    audio_dump_path, "", "Audio",
+    "Diagnostic tap. When set to a file path, every frame the guest mixer "
+    "submits is appended there as raw bytes: 256 frames of 6 channels of "
+    "BIG-ENDIAN float32, stored per-channel (planar/sequential), 6144 bytes "
+    "per submit. This is the guest's own mix output, captured before our "
+    "5.1->stereo fold, so it distinguishes 'the game handed us bad audio' from "
+    "'we mangled good audio'. A RELATIVE path is placed next to log_file, which "
+    "avoids having to know the sandbox container path on iOS - it moves on "
+    "every reinstall. Empty disables the tap.");
+
+REXCVAR_DEFINE_INT32(
+    audio_dump_max_frames, 4000, "Audio",
+    "Frames to capture before audio_dump_path stops writing. 4000 frames is "
+    "about 21 seconds and 24 MB.")
+    .range(1, 200000);
 
 namespace {
 
@@ -96,21 +131,19 @@ bool SDLAudioDriver::Initialize() {
   }
   sdl_initialized_ = true;
 
+  // 0 asks the device; 2 or 6 pins it. Anything else is treated as "ask".
+  const int32_t forced_channels = REXCVAR_GET(audio_device_channels);
+  const uint8_t initial_channels =
+      (forced_channels == 2 || forced_channels == 6)
+          ? static_cast<uint8_t>(forced_channels)
+          : static_cast<uint8_t>(frame_channels_);
+
   SDL_AudioSpec desired_spec = {};
   SDL_AudioSpec obtained_spec = {};
   desired_spec.freq = frame_frequency_;
   desired_spec.format = SDL_AUDIO_F32LE;
-#if defined(__ANDROID__)
-  // Android's low-latency paths are overwhelmingly stereo. Requesting the
-  // Xbox mix's six channels directly made AAudio reject its exclusive MMAP
-  // path on AYN Odin firmware, try every sample format, and finally demote the
-  // stream to a high-latency shared AudioTrack. Keep the six-channel guest
-  // mix internally and downmix only at the SDL output boundary.
-  desired_spec.channels = 2;
-#else
-  desired_spec.channels = frame_channels_;
-#endif
-  sdl_device_channels_ = desired_spec.channels;
+  desired_spec.channels = initial_channels;
+  sdl_device_channels_ = initial_channels;
   sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
                                           SDLCallback, this);
   if (!sdl_stream_) {
@@ -129,12 +162,7 @@ bool SDLAudioDriver::Initialize() {
     obtained_spec = desired_spec;
   }
 
-  REXAPU_INFO(
-      "SDL audio opened: requested={} Hz/{} ch/format {}, device={} Hz/{} ch/format {}",
-      desired_spec.freq, desired_spec.channels, int(desired_spec.format), obtained_spec.freq,
-      obtained_spec.channels, int(obtained_spec.format));
-
-  if (obtained_spec.channels == 2 && desired_spec.channels != 2) {
+  if (forced_channels == 0 && obtained_spec.channels == 2) {
     SDL_DestroyAudioStream(sdl_stream_);
     sdl_stream_ = nullptr;
     desired_spec.channels = 2;
@@ -167,7 +195,25 @@ bool SDLAudioDriver::Initialize() {
     if (SDL_GetAudioDeviceFormat(sdl_device, &active_spec, &device_sample_frames) &&
         device_sample_frames > 0) {
       SetAutoDeviceSampleFrames(device_sample_frames);
-      REXAPU_INFO("SDL audio device buffer: {} sample frames", device_sample_frames);
+    }
+  }
+
+  // What the device actually settled on was never recorded anywhere, which
+  // made every audio report on this port guesswork. The guest side is fixed at
+  // 48000Hz / 6ch / 256 samples per frame (187.5 frames a second); a device
+  // that disagrees on rate is resampled by SDL, and one that disagrees on
+  // channels decides whether our own 5.1 fold runs at all.
+  {
+    SDL_AudioSpec active_spec = {};
+    int device_sample_frames = 0;
+    if (SDL_GetAudioDeviceFormat(sdl_device, &active_spec, &device_sample_frames)) {
+      REXAPU_INFO(
+          "SDLAudioDriver: device freq={}Hz channels={} sample_frames={} ({:.1f}ms); "
+          "guest 48000Hz/6ch/256 -> pushing {}ch, fold={}",
+          active_spec.freq, active_spec.channels, device_sample_frames,
+          active_spec.freq > 0 ? (double(device_sample_frames) * 1000.0 / active_spec.freq) : 0.0,
+          uint32_t(sdl_device_channels_),
+          sdl_device_channels_ == 2 ? "ours (5.1->stereo)" : "device");
     }
   }
 
@@ -189,6 +235,88 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
 
   std::memcpy(output_frame, input_frame, frame_samples_ * sizeof(float));
 
+  if (REXCVAR_GET(audio_stats)) {
+    // An all-zero frame is the dropout: the mixer met its deadline and handed
+    // us nothing to play. Endian-safe - a big-endian float is zero only when
+    // all four of its bytes are, and any other bit pattern (denormal, NaN)
+    // compares unequal to 0.0f whichever way it is read.
+    bool silent = true;
+    for (uint32_t i = 0; i < frame_samples_; i++) {
+      if (output_frame[i] != 0.0f) {
+        silent = false;
+        break;
+      }
+    }
+    stats_mix_submits_.fetch_add(1, std::memory_order_relaxed);
+    if (silent) {
+      stats_mix_silent_.fetch_add(1, std::memory_order_relaxed);
+      mix_silence_run_++;
+    } else if (mix_silence_run_) {
+      // Runs are what the ear hears. A long run is the game being quiet; a
+      // 1-3 frame run (5-16ms) is a hole punched in music that is still
+      // playing, and on iOS those came one per 16.7ms guest frame.
+      stats_mix_gaps_.fetch_add(1, std::memory_order_relaxed);
+      if (mix_silence_run_ <= 3) {
+        stats_mix_gaps_short_.fetch_add(1, std::memory_order_relaxed);
+      }
+      mix_silence_run_ = 0;
+    }
+  }
+
+  if (!REXCVAR_GET(audio_dump_path).empty()) {
+    // Only the guest audio worker reaches SubmitFrame, but guard anyway: the
+    // cost is uncontended and this runs under the global critical region.
+    static std::mutex dump_mutex;
+    static std::ofstream dump_file;
+    static int32_t dump_frames = 0;
+    std::lock_guard<std::mutex> dump_guard(dump_mutex);
+    if (!dump_file.is_open() && dump_frames == 0) {
+      std::filesystem::path dump_path(REXCVAR_GET(audio_dump_path));
+      if (dump_path.is_relative()) {
+        const std::filesystem::path log_path(REXCVAR_GET(log_file));
+        if (!log_path.empty()) {
+          dump_path = log_path.parent_path() / dump_path;
+        }
+      }
+      dump_file.open(dump_path, std::ios::binary | std::ios::trunc);
+      if (dump_file.is_open()) {
+        REXAPU_INFO("SDLAudioDriver: dumping guest mix to '{}' ({} frames max)",
+                    dump_path.string(), REXCVAR_GET(audio_dump_max_frames));
+      } else {
+        REXAPU_ERROR("SDLAudioDriver: could not open audio_dump_path '{}'",
+                     dump_path.string());
+      }
+    }
+    // Skip the run-up: the guest mixer submits silence from the moment the
+    // audio system starts, which is long before the game plays anything, so a
+    // capture that began at the first submit was 100% zeros. Start at the
+    // first frame carrying signal, then keep everything after it - including
+    // silence, because the gaps are the thing being diagnosed.
+    static bool dump_started = false;
+    if (!dump_started) {
+      for (uint32_t i = 0; i < frame_samples_; i++) {
+        if (output_frame[i] != 0.0f) {
+          dump_started = true;
+          break;
+        }
+      }
+      if (dump_started) {
+        REXAPU_INFO("SDLAudioDriver: guest mix dump armed (first frame with signal)");
+      }
+    }
+    if (dump_file.is_open() && dump_started) {
+      if (dump_frames < REXCVAR_GET(audio_dump_max_frames)) {
+        dump_file.write(reinterpret_cast<const char*>(output_frame),
+                        std::streamsize(frame_samples_ * sizeof(float)));
+        dump_frames++;
+      } else {
+        dump_file.flush();
+        dump_file.close();
+        REXAPU_INFO("SDLAudioDriver: guest mix dump complete ({} frames)", dump_frames);
+      }
+    }
+  }
+
   static uint32_t sdl_submit_count = 0;
   if (sdl_submit_count < 10) {
     std::unique_lock<std::mutex> guard(frames_mutex_);
@@ -203,6 +331,11 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
     PROFILE_BUFFER_QUEUE_DEPTH(static_cast<int64_t>(frames_queued_.size()));
   }
   frames_available_cv_.notify_one();
+}
+
+size_t SDLAudioDriver::QueuedFrameCount() const {
+  std::unique_lock<std::mutex> guard(frames_mutex_);
+  return frames_queued_.size();
 }
 
 void SDLAudioDriver::Shutdown() {
@@ -320,6 +453,11 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
             conversion::sequential_6_BE_to_interleaved_6_LE(data, buffer, channel_samples_);
             break;
           default:
+            // `data` is SDL_stack_alloc (alloca) and therefore uninitialized,
+            // and assert_unhandled_case compiles to nothing under NDEBUG - so
+            // in a release build an unexpected channel count pushed raw stack
+            // contents to the speaker. Emit silence instead.
+            std::memset(data, 0, len);
             assert_unhandled_case(driver->sdl_device_channels_);
             break;
         }
@@ -357,6 +495,16 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
           driver->stats_queue_min_ == SIZE_MAX ? 0 : driver->stats_queue_min_,
           driver->stats_queue_max_, driver->pace_deferred_credits_,
           driver->pace_allowance_frames_, driver->stats_max_callback_gap_ns_ / 1000000ull);
+      {
+        const uint32_t subs = driver->stats_mix_submits_.exchange(0, std::memory_order_relaxed);
+        const uint32_t sil = driver->stats_mix_silent_.exchange(0, std::memory_order_relaxed);
+        const uint32_t gaps = driver->stats_mix_gaps_.exchange(0, std::memory_order_relaxed);
+        const uint32_t shrt = driver->stats_mix_gaps_short_.exchange(0, std::memory_order_relaxed);
+        REXAPU_INFO(
+            "Guest mix ({:.1f}s): submits={} all-silent={} ({:.1f}%) gaps={} of which "
+            "short(1-3 frames, 5-16ms)={}",
+            window_s, subs, sil, subs ? double(sil) * 100.0 / double(subs) : 0.0, gaps, shrt);
+      }
       driver->stats_window_start_ns_ = now_ns;
       driver->stats_callbacks_ = 0;
       driver->stats_frames_ = 0;

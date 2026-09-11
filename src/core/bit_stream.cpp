@@ -39,12 +39,20 @@ uint64_t BitStream::Peek(size_t num_bits) {
   assert_false(num_bits > 57);
   assert_false(offset_bits_ + num_bits > size_bits_);
 
+  if (num_bits == 0) {
+    return 0;
+  }
+
   size_t offset_bytes = offset_bits_ >> 3;
   size_t rel_offset_bits = offset_bits_ - (offset_bytes << 3);
 
   // offset -->
   // ..[junk]..| target bits |....[junk].............
-  uint64_t bits = *(uint64_t*)(buffer_ + offset_bytes);
+  // A packet header may be unaligned or occupy the last bytes of its buffer.
+  // Zero-pad a bounded copy instead of reading an unaligned eight-byte word.
+  uint64_t bits = 0;
+  const size_t available_bytes = (size_bits_ + 7) / 8 - offset_bytes;
+  std::memcpy(&bits, buffer_ + offset_bytes, std::min(sizeof(bits), available_bytes));
 
   // We need the data in little endian.
   // TODO: Have a flag specifying endianness of data?

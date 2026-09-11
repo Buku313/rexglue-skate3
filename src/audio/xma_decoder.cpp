@@ -10,6 +10,7 @@
  */
 
 #include <chrono>
+#include <thread>
 
 #include <rex/audio/xma/context.h>
 #include <rex/audio/xma/decoder.h>
@@ -30,6 +31,13 @@ extern "C" {
 }  // extern "C"
 
 REXCVAR_DEFINE_BOOL(ffmpeg_verbose, false, "Audio", "Verbose FFmpeg output (debug and above)");
+
+REXCVAR_DEFINE_BOOL(xma_stats, false, "Audio",
+                    "Log a 5-second XMA decode line: frames decoded, 256-byte output blocks "
+                    "written, active contexts, and why Work() made no progress. audio_stats "
+                    "covers the device side; this covers the stage that FEEDS it. Turn on "
+                    "when audio plays slow or stretched while the device stats look clean.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 // As with normal Microsoft, there are like twelve different ways to access
 // the audio APIs. Early games use XMA*() methods almost exclusively to touch
@@ -146,18 +154,93 @@ X_STATUS XmaDecoder::Setup(system::KernelState* kernel_state) {
   return X_STATUS_SUCCESS;
 }
 
+REXCVAR_DEFINE_INT32(
+    xma_worker_poll_us, 2000, "Audio",
+    "How long the decoder worker sleeps after a sweep that decoded nothing. "
+    "The guest only permits a decode while output_buffer_valid is set, which "
+    "measured 9-15% of attempts, so this interval sets how many chances the "
+    "worker gets to catch an open window before the mixer needs the data. At "
+    "the original 2000us that is 2.7 polls per 5.33ms mixer chunk and so only "
+    "0.23 (iOS) to 0.39 (macOS) PERMITTED refills per chunk - under one, which "
+    "is why rings run dry and the mix goes silent for 5-16ms at a time. Lower "
+    "values cost idle CPU on a thread that measured under 1.5% of one core.")
+    .range(50, 20000)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 void XmaDecoder::WorkerThreadMain() {
+  auto stats_window_start = std::chrono::steady_clock::now();
   while (worker_running_) {
     // Okay, let's loop through XMA contexts to find ones we need to decode!
     bool did_work = false;
+    uint32_t active = 0;
+    const bool stats_enabled = REXCVAR_GET(xma_stats);
     for (uint32_t n = 0; n < kContextCount && worker_running_; n++) {
       XmaContext& context = contexts_[n];
+      if (stats_enabled && context.is_allocated() && context.is_enabled()) {
+        active++;
+      }
       bool worked = context.Work();
       if (worked) {
         context.SignalWorkDone();
         PROFILE_XMA_FRAME_DECODED();
       }
       did_work = did_work || worked;
+    }
+
+    if (stats_enabled) {
+      using Stats = XmaContext::DecodeStats;
+      (did_work ? Stats::work_progress : Stats::work_no_progress)
+          .fetch_add(1, std::memory_order_relaxed);
+      Stats::active_contexts.store(active, std::memory_order_relaxed);
+
+      const auto now = std::chrono::steady_clock::now();
+      const auto window = now - stats_window_start;
+      if (window >= std::chrono::seconds(5)) {
+        const double secs = std::chrono::duration<double>(window).count();
+        const uint64_t frames = Stats::frames_decoded.exchange(0, std::memory_order_relaxed);
+        const uint64_t blocks = Stats::blocks_written.exchange(0, std::memory_order_relaxed);
+        const uint64_t prog = Stats::work_progress.exchange(0, std::memory_order_relaxed);
+        const uint64_t noprog = Stats::work_no_progress.exchange(0, std::memory_order_relaxed);
+        const uint64_t nospace = Stats::no_output_space.exchange(0, std::memory_order_relaxed);
+        const uint64_t ringinv = Stats::ring_marked_invalid.exchange(0, std::memory_order_relaxed);
+        const uint64_t inv_after_wr =
+            Stats::invalid_after_write.exchange(0, std::memory_order_relaxed);
+        const uint64_t dec_us = Stats::decode_us.exchange(0, std::memory_order_relaxed);
+        const uint32_t voices = Stats::TakeVoiceCount();
+        const uint64_t o_ent = Stats::old_entered.exchange(0, std::memory_order_relaxed);
+        const uint64_t o_nov = Stats::old_no_output_valid.exchange(0, std::memory_order_relaxed);
+        const uint64_t o_niv = Stats::old_no_input_valid.exchange(0, std::memory_order_relaxed);
+        const uint64_t o_full = Stats::old_ring_full.exchange(0, std::memory_order_relaxed);
+        const uint64_t o_keep = Stats::old_ring_kept_valid.exchange(0, std::memory_order_relaxed);
+        const uint64_t o_give = Stats::old_ring_full_gave_up.exchange(0, std::memory_order_relaxed);
+        const uint64_t o_dry = Stats::old_ring_drained.exchange(0, std::memory_order_relaxed);
+        const uint32_t dry_voices = Stats::TakeDrainedVoiceCount();
+
+        // A 256-byte block is 128 int16 samples, so one frame (512 samples per
+        // channel) is 10.67ms of audio. frames/s divided by 93.75 is therefore
+        // the number of voices being sustained at real time - the useful
+        // reading. active_ctx counts ALLOCATED contexts, which the free-running
+        // model pins at 256 and which is NOT a voice count.
+        //
+        // invalid_after_write is the one that matters: clearing
+        // output_buffer_valid right after writing means the ring wrapped to
+        // read==write and the guest is being told "no data" about audio we
+        // just produced.
+        REXAPU_INFO(
+            "XMA stats ({:.1f}s): frames={} ({:.0f}/s = {:.1f} voices at real time) "
+            "blocks={} ({:.0f}/s) active_ctx={} | sweeps prog={} noprog={} "
+            "no_output_space={} ring_marked_invalid={} (after-a-write={}) | REAL voices={} "
+            "need={:.0f} frames/s, decode_cpu={:.1f}% of one core",
+            secs, frames, double(frames) / secs, double(frames) / secs / 93.75, blocks,
+            double(blocks) / secs, active, prog, noprog, nospace, ringinv, inv_after_wr,
+            voices, double(voices) * 93.75, double(dec_us) / (secs * 1e6) * 100.0);
+        REXAPU_INFO(
+            "XMA old-path calls={} | bailed: output_buffer_valid=0 -> {}, no valid input -> {}, "
+            "ring already full -> {} | brim-full kept valid={} gave-up={} | RAN DRY {} times "
+            "across {} voices",
+            o_ent, o_nov, o_niv, o_full, o_keep, o_give, o_dry, dry_voices);
+        stats_window_start = now;
+      }
     }
 
     if (paused_) {
@@ -172,7 +255,17 @@ void XmaDecoder::WorkerThreadMain() {
     // disables them (hardware free-running semantics, see XmaContext::Work),
     // so poll on a short cadence to refill output rings as the game consumes
     // them - real hardware resumes by itself, there is no kick to wake us.
-    rex::thread::Wait(work_event_.get(), false, std::chrono::milliseconds(2));
+    const int32_t poll_us = REXCVAR_GET(xma_worker_poll_us);
+    if (poll_us >= 1000) {
+      rex::thread::Wait(work_event_.get(), false, std::chrono::milliseconds(poll_us / 1000));
+    } else {
+      // Wait() takes whole milliseconds only. Below that, check the kick event
+      // without blocking and sleep the remainder - at these intervals the
+      // sweep itself is the wake-up, so losing the event's latency edge costs
+      // nothing.
+      rex::thread::Wait(work_event_.get(), false, std::chrono::milliseconds(0));
+      std::this_thread::sleep_for(std::chrono::microseconds(poll_us));
+    }
   }
 }
 
