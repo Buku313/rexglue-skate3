@@ -13,6 +13,7 @@
  *              role as a function dispatch table rather than a CPU emulator.
  */
 
+#include <rex/cvar.h>
 #include <rex/assert.h>
 #include <rex/dbg.h>
 #include <rex/logging.h>
@@ -137,6 +138,9 @@ bool RecoverKnownSkate3InvalidCallback(PPCContext& ctx, uint8_t* base) {
 
 }  // namespace
 
+REXCVAR_DEFINE_BOOL(guest_fatal_invalid_call, false, "CPU",
+                    "Abort on an invalid guest call instead of logging and returning");
+
 static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* base) {
   auto* thread_state = ThreadState::Get();
   const uint32_t thread_id = thread_state ? thread_state->thread_id() : 0;
@@ -160,14 +164,18 @@ static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* base) {
     return;
   }
 #endif
-  REX_FATAL(
-      "Call to invalid or unregistered function: target=0x{:08X} guest_lr=0x{:08X} "
-      "guest_sp=0x{:08X} guest_tid=0x{:08X} r3=0x{:08X} r4=0x{:08X} "
-      "r5=0x{:08X} r6=0x{:08X} r7=0x{:08X} r8=0x{:08X}",
-      ctx.last_indirect_target, static_cast<uint32_t>(ctx.lr), static_cast<uint32_t>(ctx.r1.u64),
-      thread_id, static_cast<uint32_t>(ctx.r3.u64), static_cast<uint32_t>(ctx.r4.u64),
-      static_cast<uint32_t>(ctx.r5.u64), static_cast<uint32_t>(ctx.r6.u64),
-      static_cast<uint32_t>(ctx.r7.u64), static_cast<uint32_t>(ctx.r8.u64));
+  if (REXCVAR_GET(guest_fatal_invalid_call)) {
+    REX_FATAL("Invalid guest function {:08X} at lr {:08X}", ctx.last_indirect_target,
+              static_cast<uint32_t>(ctx.lr));
+  }
+  // Andrew's non-fatal compatibility behavior, with bounded logging. Keep
+  // Buku's exact-call-site recoveries above; they also initialize outputs.
+  static std::atomic<uint64_t> invalid_calls{0};
+  const uint64_t n = invalid_calls.fetch_add(1, std::memory_order_relaxed);
+  if (n < 8 || (n & (n - 1)) == 0) {
+    REXLOG_ERROR("Unresolved guest call {:08X}, lr {:08X}, thread {:08X} ({}): returning; guest state may be invalid",
+                 ctx.last_indirect_target, static_cast<uint32_t>(ctx.lr), thread_id, n + 1);
+  }
 }
 
 PPCFunc* ResolveIndirectFunction(uint32_t guest_address) {
@@ -286,12 +294,9 @@ uint64_t FunctionDispatcher::ExecuteInterrupt(ThreadState* thread_state, uint32_
   uint32_t old_tls_ptr = memory::load_and_swap<uint32_t>(pcr_address);
   memory::store_and_swap<uint32_t>(pcr_address, 0);
 
-  if (!Execute(thread_state, address)) {
-    return 0xDEADBABE;
-  }
-
-  // Restore TLS ptr.
+  const bool executed = Execute(thread_state, address);
   memory::store_and_swap<uint32_t>(pcr_address, old_tls_ptr);
+  if (!executed) return 0xDEADBABE;
 
   return ctx->r3.u64;
 }

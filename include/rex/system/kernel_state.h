@@ -320,7 +320,23 @@ class KernelState {
   void CompleteOverlappedDeferredEx(
       std::move_only_function<X_RESULT(uint32_t&, uint32_t&)> completion_callback,
       uint32_t overlapped_ptr, std::move_only_function<void()> pre_callback = nullptr,
-      std::move_only_function<void()> post_callback = nullptr);
+      std::move_only_function<void()> post_callback = nullptr, bool skip_delay = false);
+
+  // Completes on the dispatch thread with no artificial delay. For the small
+  // query APIs: signalling the overlapped's event inside the call is a race
+  // against a caller that was told X_ERROR_IO_PENDING and has not finished
+  // arranging its wait yet, but making each of them look like it took 100ms
+  // would be worse than the bug.
+  void CompleteOverlappedDeferredNow(uint32_t overlapped_ptr, X_RESULT result,
+                                     uint32_t extended_error = 0, uint32_t length = 0) {
+    CompleteOverlappedDeferredEx(
+        [result, extended_error, length](uint32_t& cb_error, uint32_t& cb_length) -> X_RESULT {
+          cb_error = extended_error ? extended_error : static_cast<uint32_t>(result);
+          cb_length = length;
+          return result;
+        },
+        overlapped_ptr, nullptr, nullptr, /*skip_delay=*/true);
+  }
 
   bool Save(stream::ByteStream* stream);
   bool Restore(stream::ByteStream* stream);
@@ -387,6 +403,11 @@ class KernelState {
 
 // Global kernel state accessor (defined in kernel_state.cpp)
 KernelState* kernel_state();
+
+// How long a deferred overlapped completion waits before running, and how long
+// the dialog dispatchers wait before broadcasting XN_SYS_UI = false. Backed by
+// the `kernel_overlapped_delay_ms` cvar; see kernel_state.cpp.
+uint32_t DeferredOverlappedDelayMillis();
 
 // Convenience accessor for kernel memory
 inline memory::Memory* kernel_memory() {

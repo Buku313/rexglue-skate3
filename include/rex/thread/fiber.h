@@ -14,12 +14,13 @@
 #include <rex/platform.h>
 #include <cstddef>
 
-#if REX_PLATFORM_ANDROID
+#if REX_PLATFORM_ANDROID || REX_PLATFORM_IOS
+// Neither bionic nor the iOS SDK implements the *context() functions, so these
+// use their own AArch64 context switch. iOS must be tested before the MAC
+// branch below, which it also satisfies.
 #include <cstdint>
 #include <vector>
-#endif
-
-#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
+#elif REX_PLATFORM_LINUX
 #include <ucontext.h>
 #include <cstdint>
 #include <vector>
@@ -59,7 +60,10 @@ struct Fiber {
 #if REX_PLATFORM_WIN32
   void* handle_ = nullptr;
   bool is_thread_fiber_ = false;
-#elif REX_PLATFORM_ANDROID
+#elif REX_PLATFORM_ANDROID || REX_PLATFORM_IOS
+  // Stack pointer of the suspended context, as produced by
+  // rex_fiber_make_context / rex_fiber_switch. Null while this fiber is the
+  // one currently running on its thread.
   void* sp_ = nullptr;
   std::vector<uint8_t> stack_;
   void (*entry_)(void*) = nullptr;

@@ -20,6 +20,7 @@
 #include <fmt/format.h>
 
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/platform.h>
@@ -40,9 +41,24 @@
 #include <rex/system/xobject.h>
 #include <rex/system/xthread.h>
 
+// Every deferred overlapped completion sleeps this long before running, and the
+// dialog dispatchers sleep it again before broadcasting XN_SYS_UI = false. They
+// exist so a title that only creates its notification listener after the
+// overlapped completes still catches the notification. There is one dispatch
+// thread, so the cost is serial across every overlapped a boot performs -
+// which is why it is worth being able to turn down.
+REXCVAR_DEFINE_UINT32(kernel_overlapped_delay_ms, 100, "Kernel",
+                      "Delay before a deferred overlapped completion runs, and before the "
+                      "XN_SYS_UI notification that follows a system dialog. Serialised on the "
+                      "single kernel dispatch thread, so it is pure boot latency; lower it to "
+                      "boot faster, at the risk of a title missing a notification.")
+    .range(0, 1000);
+
 namespace rex::system {
 
-constexpr uint32_t kDeferredOverlappedDelayMillis = 100;
+uint32_t DeferredOverlappedDelayMillis() {
+  return REXCVAR_GET(kernel_overlapped_delay_ms);
+}
 
 // This is a global object initialized with the XboxkrnlModule.
 // It references the current kernel state object that all kernel methods should
@@ -1121,22 +1137,34 @@ void KernelState::CompleteOverlappedDeferred(std::move_only_function<X_RESULT()>
 void KernelState::CompleteOverlappedDeferredEx(
     std::move_only_function<X_RESULT(uint32_t&, uint32_t&)> completion_callback,
     uint32_t overlapped_ptr, std::move_only_function<void()> pre_callback,
-    std::move_only_function<void()> post_callback) {
+    std::move_only_function<void()> post_callback, bool skip_delay) {
   REXSYS_DEBUG("CompleteOverlappedDeferredEx: queuing for overlapped {:08X}", overlapped_ptr);
   auto ptr = memory()->TranslateVirtual(overlapped_ptr);
   XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
   XOverlappedSetContext(ptr, XThread::GetCurrentThreadHandle());
   auto global_lock = global_critical_region_.Acquire();
   dispatch_queue_.push_back(
-      [this, overlapped_ptr, completion_callback = std::move(completion_callback),
+      [this, overlapped_ptr, skip_delay, completion_callback = std::move(completion_callback),
        pre_callback = std::move(pre_callback), post_callback = std::move(post_callback)]() mutable {
         REXSYS_DEBUG("Deferred overlapped {:08X}: running pre_callback", overlapped_ptr);
         if (pre_callback) {
           pre_callback();
         }
-        REXSYS_DEBUG("Deferred overlapped {:08X}: sleeping {}ms", overlapped_ptr,
-                     kDeferredOverlappedDelayMillis);
-        rex::thread::Sleep(std::chrono::milliseconds(kDeferredOverlappedDelayMillis));
+        // The delay exists to make dialog-shaped operations look like they
+        // took time. What actually matters for correctness is completing on
+        // this thread AFTER the caller returned, so a caller told
+        // X_ERROR_IO_PENDING has finished arranging its wait - and for the
+        // small query APIs, paying 100ms each for that would be absurd.
+        const uint32_t delay_ms = skip_delay ? 0u : DeferredOverlappedDelayMillis();
+        // Counted at info level: these are rare (dialogs, content enumeration),
+        // they serialise on this one thread, and the running total is how the
+        // delay's share of boot time gets attributed.
+        static std::atomic<uint32_t> s_deferred_count{0};
+        REXSYS_INFO("Deferred overlapped {:08X}: #{} sleeping {}ms", overlapped_ptr,
+                    s_deferred_count.fetch_add(1, std::memory_order_relaxed) + 1, delay_ms);
+        if (delay_ms != 0) {
+          rex::thread::Sleep(std::chrono::milliseconds(delay_ms));
+        }
         uint32_t extended_error, length;
         REXSYS_DEBUG("Deferred overlapped {:08X}: running completion", overlapped_ptr);
         auto result = completion_callback(extended_error, length);

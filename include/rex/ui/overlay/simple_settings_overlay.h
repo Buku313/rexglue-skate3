@@ -93,6 +93,13 @@ class SimpleSettingsDialog final : public ImGuiDialog {
   PollGamepadCallback poll_gamepad_;
   SimpleProfileState profiles_;
   bool visible_ = false;
+  bool video_dirty_ = false;
+  float video_dirty_age_ = 0.0f;
+  float press_start_x_ = 0.0f;
+  float press_start_y_ = 0.0f;
+  bool press_dragged_ = false;
+  bool drag_in_content_ = false;
+  float drag_start_scroll_ = 0.0f;
 
   // Staged setting values (committed by SaveVideo / SaveProfile).
   GraphicsDeviceList device_list_;

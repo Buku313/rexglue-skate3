@@ -13,7 +13,6 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 
 #include <signal.h>
 
-#include <algorithm>
 #include <atomic>
 #include <array>
 #include <cerrno>
@@ -24,18 +23,22 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #include <memory>
 
 #include <pthread.h>
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 #include <semaphore.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
-#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
+#if REX_PLATFORM_LINUX
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
 #endif
 
 #include <rex/assert.h>
 #include <rex/chrono/chrono_steady_cast.h>
+#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/thread/timer_queue.h>
 
@@ -43,12 +46,26 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 
 #if REX_PLATFORM_ANDROID
 #include <dlfcn.h>
+#include <sys/resource.h>
+
+#include <charconv>
+#include <cstring>
+#include <string_view>
 
 #include <rex/main_android.h>
 #include <rex/string/util.h>
 #endif
 
+// Robust mutexes let a wait recover when the owning thread dies (EOWNERDEAD).
+// Bionic implements neither PTHREAD_MUTEX_ROBUST nor pthread_mutex_consistent,
+// so Android falls back to plain std::mutex - the same path macOS uses.
 #if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
+#define REX_HAS_ROBUST_MUTEX 1
+#else
+#define REX_HAS_ROBUST_MUTEX 0
+#endif
+
+#if REX_PLATFORM_LINUX
 // SIGEV_THREAD_ID in timer_create(...) is a Linux extension
 #define REX_HAS_SIGEV_THREAD_ID 1
 #ifdef __GLIBC__
@@ -59,6 +76,176 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #endif
 #else
 #define REX_HAS_SIGEV_THREAD_ID 0
+#endif
+
+#if REX_PLATFORM_ANDROID
+REXCVAR_DEFINE_STRING(
+    android_thread_placement_map, "", "Threading",
+    "Per-thread CPU placement on Android, as "
+    "\"prefix=cpu:<cores>[,nice:<n>];prefix=...\" matched against the thread "
+    "name (first matching prefix wins; empty disables the feature). <cores> is "
+    "a '+'-separated list of core indices or ranges, e.g. cpu:4-7 for the big "
+    "cores of a 1+3+4 Snapdragon or cpu:0+2-3. nice runs from -20 (most urgent) "
+    "to 19; Android refuses SCHED_FIFO for apps, so nice is the only priority "
+    "lever. Without a map the scheduler is free to park the six hot guest "
+    "threads on the efficiency cores while the frame waits for them.");
+
+namespace {
+
+// Applied to the CALLING thread only, from the self-naming paths, like the
+// Apple QoS map below: a thread names itself before it enters its start
+// routine, which is the one moment its role is known while its own affinity
+// and nice can still be set without racing it.
+bool ParseInt(std::string_view s, int& out) {
+  return !s.empty() && std::from_chars(s.data(), s.data() + s.size(), out).ec == std::errc();
+}
+
+void ApplyPlacementForCurrentThreadName(std::string_view name) {
+  if (name.empty()) {
+    return;
+  }
+  const std::string& map = REXCVAR_GET(android_thread_placement_map);
+  if (map.empty()) {
+    return;
+  }
+  std::string_view rest(map);
+  while (!rest.empty()) {
+    const size_t sep = rest.find(';');
+    const std::string_view entry = rest.substr(0, sep);
+    rest = sep == std::string_view::npos ? std::string_view() : rest.substr(sep + 1);
+
+    const size_t eq = entry.find('=');
+    if (eq == std::string_view::npos) {
+      continue;
+    }
+    const std::string_view prefix = entry.substr(0, eq);
+    std::string_view spec = entry.substr(eq + 1);
+    if (prefix.empty() || name.compare(0, prefix.size(), prefix) != 0) {
+      continue;
+    }
+
+    // First match wins, so the map reads as an ordered rule list.
+    cpu_set_t cpus;
+    CPU_ZERO(&cpus);
+    bool have_cpus = false;
+    bool have_nice = false;
+    int nice_value = 0;
+    while (!spec.empty()) {
+      const size_t comma = spec.find(',');
+      const std::string_view field = spec.substr(0, comma);
+      spec = comma == std::string_view::npos ? std::string_view() : spec.substr(comma + 1);
+      if (field.rfind("cpu:", 0) == 0) {
+        std::string_view list = field.substr(4);
+        while (!list.empty()) {
+          const size_t plus = list.find('+');
+          const std::string_view range = list.substr(0, plus);
+          list = plus == std::string_view::npos ? std::string_view() : list.substr(plus + 1);
+          const size_t dash = range.find('-');
+          int lo = 0;
+          int hi = 0;
+          if (dash == std::string_view::npos) {
+            if (!ParseInt(range, lo)) {
+              continue;
+            }
+            hi = lo;
+          } else if (!ParseInt(range.substr(0, dash), lo) ||
+                     !ParseInt(range.substr(dash + 1), hi)) {
+            continue;
+          }
+          for (int cpu = std::max(lo, 0); cpu <= hi && cpu < CPU_SETSIZE; ++cpu) {
+            CPU_SET(cpu, &cpus);
+            have_cpus = true;
+          }
+        }
+      } else if (field.rfind("nice:", 0) == 0) {
+        have_nice = ParseInt(field.substr(5), nice_value);
+      }
+    }
+
+    const pid_t tid = gettid();
+    if (have_cpus && sched_setaffinity(tid, sizeof(cpus), &cpus) != 0) {
+      // EINVAL is the usual failure: the requested cores are outside the
+      // cpuset Android put this process in (a background app gets the small
+      // cores only). Logged and ignored - the thread still runs.
+      REXSYS_WARN("thread placement: \"{}\" affinity failed: {}", name, std::strerror(errno));
+    }
+    if (have_nice && setpriority(PRIO_PROCESS, tid, nice_value) != 0) {
+      REXSYS_WARN("thread placement: \"{}\" nice {} failed: {}", name, nice_value,
+                  std::strerror(errno));
+    }
+    REXSYS_INFO("thread placement: \"{}\" -> {}", name, entry);
+    return;
+  }
+}
+
+}  // namespace
+#endif  // REX_PLATFORM_ANDROID
+
+#if defined(__APPLE__)
+REXCVAR_DEFINE_STRING(
+    apple_thread_qos_map, "", "Threading",
+    "Per-thread quality of service on Apple platforms, as "
+    "\"prefix=class;prefix=class;...\" matched against the thread name (first "
+    "matching prefix wins; empty disables the feature and every thread keeps "
+    "the flat USER_INITIATED default). Classes: ui (USER_INTERACTIVE), in "
+    "(USER_INITIATED), def (DEFAULT), ut (UTILITY), bg (BACKGROUND). An A15 "
+    "has two performance cores against four efficiency ones, and the title "
+    "runs six threads that each want a quarter core or more, so leaving the "
+    "frame-critical producers to contend with the streaming pool costs frames "
+    "that no amount of per-thread optimisation recovers.");
+
+namespace {
+
+// Applied to the CALLING thread only - pthread_set_qos_class_self_np is
+// self-only by design, which is why the hook lives on the self-naming paths
+// (a thread names itself before it runs its entry point).
+void ApplyQosForCurrentThreadName(std::string_view name) {
+  if (name.empty()) {
+    return;
+  }
+  const std::string& map = REXCVAR_GET(apple_thread_qos_map);
+  if (map.empty()) {
+    return;
+  }
+  std::string_view rest(map);
+  while (!rest.empty()) {
+    const size_t sep = rest.find(';');
+    std::string_view entry = rest.substr(0, sep);
+    rest = sep == std::string_view::npos ? std::string_view() : rest.substr(sep + 1);
+
+    const size_t eq = entry.find('=');
+    if (eq == std::string_view::npos) {
+      continue;
+    }
+    const std::string_view prefix = entry.substr(0, eq);
+    const std::string_view cls = entry.substr(eq + 1);
+    if (prefix.empty() || name.compare(0, prefix.size(), prefix) != 0) {
+      continue;
+    }
+
+    qos_class_t qos = QOS_CLASS_UNSPECIFIED;
+    if (cls == "ui") {
+      qos = QOS_CLASS_USER_INTERACTIVE;
+    } else if (cls == "in") {
+      qos = QOS_CLASS_USER_INITIATED;
+    } else if (cls == "def") {
+      qos = QOS_CLASS_DEFAULT;
+    } else if (cls == "ut") {
+      qos = QOS_CLASS_UTILITY;
+    } else if (cls == "bg") {
+      qos = QOS_CLASS_BACKGROUND;
+    } else {
+      REXSYS_WARN("thread qos: unknown class \"{}\" for prefix \"{}\"", cls, prefix);
+      return;
+    }
+    // First match wins, so the map reads as an ordered rule list.
+    pthread_set_qos_class_self_np(qos, 0);
+    REXSYS_INFO("thread qos: \"{}\" -> {}", name, cls);
+    return;
+  }
+}
+
+}  // namespace
 #endif
 
 namespace rex::thread {
@@ -177,8 +364,6 @@ uint32_t current_thread_system_id() {
   uint64_t thread_id;
   pthread_threadid_np(nullptr, &thread_id);
   return static_cast<uint32_t>(thread_id);
-#elif REX_PLATFORM_ANDROID
-  return static_cast<uint32_t>(gettid());
 #else
   return static_cast<uint32_t>(syscall(SYS_gettid));
 #endif
@@ -252,7 +437,7 @@ bool SetTlsValue(TlsHandle handle, uintptr_t value) {
 class PosixConditionBase {
  public:
   PosixConditionBase() {
-#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
+#if REX_HAS_ROBUST_MUTEX
     // Use robust mutexes so waits can recover if owner thread terminates.
     pthread_mutexattr_t attr;
     if (pthread_mutexattr_init(&attr) == 0) {
@@ -272,7 +457,7 @@ class PosixConditionBase {
   WaitResult Wait(std::chrono::milliseconds timeout) {
     bool executed;
     auto predicate = [this] { return this->signaled(); };
-#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
+#if REX_HAS_ROBUST_MUTEX
     auto native_mutex = static_cast<pthread_mutex_t*>(mutex_.native_handle());
     int lock_result = pthread_mutex_lock(native_mutex);
     if (lock_result == EOWNERDEAD) {
@@ -302,12 +487,100 @@ class PosixConditionBase {
     }
   }
 
-  static std::pair<WaitResult, size_t> WaitMultiple(std::vector<PosixConditionBase*>&& handles,
+  // A multi-handle wait has no POSIX equivalent, so WaitMultiple scans the
+  // handles itself - and with no way to be woken, it had to rescan on a timer.
+  // That timer was 1ms, and the scan try-locks every handle: the audio worker
+  // waits on ten of them and spent most of a performance core doing nothing
+  // else.
+  //
+  // A shared condition gives the scan a way to be woken, so a rescan happens
+  // because something was signalled rather than because a millisecond passed.
+  // Two things keep that from being just as expensive:
+  //
+  // Only a handle somebody is actually multi-waiting on wakes it. The count
+  // below is incremented for the duration of a scan; a signal to a handle with
+  // no multi-waiters skips the notify entirely. Without it every event and
+  // semaphore in the emulator - thousands a second - woke every multi-waiter,
+  // the generation had always moved by the time a scan finished, the sleep was
+  // therefore always skipped, and the "wait" was a spin. That is what the
+  // profile showed: the audio worker alone was 53% of the process's cycles,
+  // 93% of it inside this function.
+  //
+  // And a WaitAny locks one handle at a time instead of all of them at once. A
+  // wait for *any* handle does not need a consistent snapshot across them: the
+  // first signalled handle it finds is a correct answer. Locking them all did
+  // need one, could not get it with try-lock under contention, and fell back to
+  // yield-and-retry, which is the other way this function burned a core.
+  // wait_all still takes every lock, because it does need the snapshot.
+  //
+  // Lock order is always handle mutex then this one, never the reverse: the
+  // scan releases every handle lock before it waits here.
+  static std::mutex& wait_any_mutex() {
+    static std::mutex mutex;
+    return mutex;
+  }
+  static std::condition_variable& wait_any_cond() {
+    static std::condition_variable cond;
+    return cond;
+  }
+  // Guarded by wait_any_mutex().
+  static uint64_t& wait_any_generation() {
+    static uint64_t generation = 0;
+    return generation;
+  }
+  // Wakes every multi-handle scan. Used by the paths that are not a handle
+  // signal - queueing a user callback has to break the wait it is meant to
+  // interrupt, and no handle it watches has changed.
+  static void NotifyWaitAnyUnconditional() {
+    {
+      std::lock_guard<std::mutex> lock(wait_any_mutex());
+      ++wait_any_generation();
+    }
+    wait_any_cond().notify_all();
+  }
+  // The signal path. Callers hold this handle's mutex and have already made the
+  // handle signalled, so a scan that misses the notify still sees the state.
+  void NotifyWaitAny() {
+    if (multi_wait_refs_.load(std::memory_order_seq_cst) == 0) {
+      return;
+    }
+    NotifyWaitAnyUnconditional();
+  }
+
+  // Marks handles as multi-waited for as long as a scan is running, so signals
+  // to them are worth a notify. Published before the first scan reads any
+  // handle state, which is what makes a signal racing the scan safe: either the
+  // signaller sees the count and wakes us, or it set the state before we looked.
+  class MultiWaitRefs {
+   public:
+    explicit MultiWaitRefs(const std::vector<PosixConditionBase*>& handles) : handles_(handles) {
+      for (auto* handle : handles_) {
+        handle->multi_wait_refs_.fetch_add(1, std::memory_order_seq_cst);
+      }
+    }
+    ~MultiWaitRefs() {
+      for (auto* handle : handles_) {
+        handle->multi_wait_refs_.fetch_sub(1, std::memory_order_seq_cst);
+      }
+    }
+    MultiWaitRefs(const MultiWaitRefs&) = delete;
+    MultiWaitRefs& operator=(const MultiWaitRefs&) = delete;
+
+   private:
+    const std::vector<PosixConditionBase*>& handles_;
+  };
+
+  // `alert_flag`, when given, is the calling thread's pending-user-callback
+  // flag. Returning kTimeout as soon as it is set lets an alertable wait pass
+  // the whole remaining timeout down instead of slicing it into milliseconds
+  // and rescanning between every slice.
+  static std::pair<WaitResult, size_t> WaitMultiple(const std::vector<PosixConditionBase*>& handles,
                                                     bool wait_all,
-                                                    std::chrono::milliseconds timeout) {
+                                                    std::chrono::milliseconds timeout,
+                                                    std::atomic<bool>* alert_flag = nullptr) {
     assert_true(!handles.empty());
 
-    if (handles.size() == 1) {
+    if (handles.size() == 1 && alert_flag == nullptr) {
       auto result = handles[0]->Wait(timeout);
       return std::make_pair(result, 0);
     }
@@ -317,41 +590,84 @@ class PosixConditionBase {
                         ? std::chrono::steady_clock::time_point::max()
                         : start_time + timeout;
 
-    // POSIX has no direct WaitForMultipleObjects equivalent.  All condition
-    // types publish state changes through the shared epoch/CV below, allowing
-    // a multi-wait to sleep until any member changes instead of polling every
-    // millisecond.  Lock the member conditions in a stable address order so
-    // concurrent multi-waits cannot deadlock when passed different orders.
-    std::vector<PosixConditionBase*> lock_order = handles;
-    std::sort(lock_order.begin(), lock_order.end(), std::less<PosixConditionBase*>());
-    lock_order.erase(std::unique(lock_order.begin(), lock_order.end()), lock_order.end());
+    MultiWaitRefs refs(handles);
+
+    // Reused across iterations so a scan does not allocate. Only wait_all needs
+    // it; a WaitAny holds one lock at a time.
     std::vector<std::unique_lock<std::mutex>> locks;
-    locks.reserve(lock_order.size());
+    if (wait_all) {
+      locks.reserve(handles.size());
+    }
+
     while (true) {
-      const uint64_t observed_epoch = multi_wait_epoch_.load(std::memory_order_acquire);
+      if (alert_flag != nullptr && alert_flag->load(std::memory_order_acquire)) {
+        return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
+      }
+
+      // Read before the scan: a signal that arrives while scanning changes this,
+      // and the wait below then returns immediately instead of sleeping through
+      // the thing it was waiting for.
+      uint64_t generation_before_scan;
+      {
+        std::lock_guard<std::mutex> lock(wait_any_mutex());
+        generation_before_scan = wait_any_generation();
+      }
+
       size_t first_signaled = std::numeric_limits<size_t>::max();
       bool condition_met = false;
 
-      locks.clear();
-
-      for (PosixConditionBase* handle : lock_order) {
-#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
-        auto native_mutex = static_cast<pthread_mutex_t*>(handle->mutex_.native_handle());
-        int result = pthread_mutex_lock(native_mutex);
-        if (result == 0 || result == EOWNERDEAD) {
+      if (!wait_all) {
+        // One handle at a time. No try-lock, so no contention spin.
+        for (size_t i = 0; i < handles.size(); ++i) {
+          auto* handle = handles[i];
+#if REX_HAS_ROBUST_MUTEX
+          auto native_mutex = static_cast<pthread_mutex_t*>(handle->mutex_.native_handle());
+          int result = pthread_mutex_lock(native_mutex);
           if (result == EOWNERDEAD) {
             pthread_mutex_consistent(native_mutex);
+          } else if (result != 0) {
+            continue;
           }
-          locks.emplace_back(handle->mutex_, std::adopt_lock);
-        } else {
-          return std::make_pair<WaitResult, size_t>(WaitResult::kFailed, 0);
-        }
+          std::unique_lock<std::mutex> lock(handle->mutex_, std::adopt_lock);
 #else
-        locks.emplace_back(handle->mutex_);
+          std::unique_lock<std::mutex> lock(handle->mutex_);
 #endif
-      }
+          if (handle->signaled()) {
+            handle->post_execution();
+            return std::make_pair(WaitResult::kSuccess, i);
+          }
+        }
+      } else {
+        bool all_locked = true;
+        locks.clear();
+        for (size_t i = 0; i < handles.size(); ++i) {
+#if REX_HAS_ROBUST_MUTEX
+          auto native_mutex = static_cast<pthread_mutex_t*>(handles[i]->mutex_.native_handle());
+          int result = pthread_mutex_trylock(native_mutex);
+          if (result == 0 || result == EOWNERDEAD) {
+            if (result == EOWNERDEAD) {
+              pthread_mutex_consistent(native_mutex);
+            }
+            locks.emplace_back(handles[i]->mutex_, std::adopt_lock);
+          } else {
+            all_locked = false;
+            break;
+          }
+#else
+          locks.emplace_back(handles[i]->mutex_, std::try_to_lock);
+          if (!locks.back().owns_lock()) {
+            all_locked = false;
+            break;
+          }
+#endif
+        }
 
-      if (wait_all) {
+        if (!all_locked) {
+          locks.clear();
+          std::this_thread::yield();
+          continue;
+        }
+
         bool all_signaled = true;
         for (size_t i = 0; i < handles.size(); ++i) {
           if (!handles[i]->signaled()) {
@@ -363,45 +679,34 @@ class PosixConditionBase {
           }
         }
         condition_met = all_signaled;
-      } else {
-        for (size_t i = 0; i < handles.size(); ++i) {
-          if (handles[i]->signaled()) {
-            first_signaled = i;
-            condition_met = true;
-            break;
-          }
-        }
-      }
 
-      if (condition_met) {
-        if (wait_all) {
+        if (condition_met) {
           for (size_t i = 0; i < handles.size(); ++i) {
             handles[i]->post_execution();
           }
-        } else {
-          handles[first_signaled]->post_execution();
+          locks.clear();
+          return std::make_pair(WaitResult::kSuccess, first_signaled);
         }
-        return std::make_pair(WaitResult::kSuccess, first_signaled);
-      }
 
-      locks.clear();
+        locks.clear();
+      }
 
       auto now = std::chrono::steady_clock::now();
       if (now >= end_time) {
         return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
       }
 
-      std::unique_lock<std::mutex> wait_lock(multi_wait_mutex_);
-      const auto changed = [observed_epoch] {
-        return multi_wait_epoch_.load(std::memory_order_acquire) != observed_epoch;
-      };
-      if (changed()) {
-        continue;
+      // Backstop only. A signal wakes this immediately; the interval bounds how
+      // long a wait can hang if some future signal path forgets to notify.
+      constexpr auto kRescanBackstop = std::chrono::milliseconds(5);
+      auto wait_time = kRescanBackstop;
+      if (timeout != std::chrono::milliseconds::max()) {
+        wait_time = std::min(
+            kRescanBackstop, std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now));
       }
-      if (end_time == std::chrono::steady_clock::time_point::max()) {
-        multi_wait_cond_.wait(wait_lock, changed);
-      } else if (!multi_wait_cond_.wait_until(wait_lock, end_time, changed)) {
-        return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
+      std::unique_lock<std::mutex> wait_lock(wait_any_mutex());
+      if (wait_any_generation() == generation_before_scan) {
+        wait_any_cond().wait_for(wait_lock, wait_time);
       }
     }
   }
@@ -411,20 +716,13 @@ class PosixConditionBase {
   }
 
  protected:
-  static void NotifyMultiWaiters() {
-    multi_wait_epoch_.fetch_add(1, std::memory_order_release);
-    multi_wait_cond_.notify_all();
-  }
-
   inline virtual bool signaled() const = 0;
   inline virtual void post_execution() = 0;
   std::condition_variable cond_;
   std::mutex mutex_;
-
- private:
-  inline static std::atomic<uint64_t> multi_wait_epoch_{0};
-  inline static std::condition_variable multi_wait_cond_;
-  inline static std::mutex multi_wait_mutex_;
+  // How many multi-handle waits are currently scanning this handle. Read by
+  // NotifyWaitAny to decide whether a signal is worth waking them for.
+  std::atomic<uint32_t> multi_wait_refs_{0};
 };
 
 // There really is no native POSIX handle for a single wait/signal construct
@@ -442,12 +740,10 @@ class PosixCondition<Event> : public PosixConditionBase {
   virtual ~PosixCondition() = default;
 
   bool Signal() override {
-    {
-      auto lock = std::unique_lock<std::mutex>(mutex_);
-      signal_ = true;
-      cond_.notify_all();
-    }
-    NotifyMultiWaiters();
+    auto lock = std::unique_lock<std::mutex>(mutex_);
+    signal_ = true;
+    cond_.notify_all();
+    NotifyWaitAny();
     return true;
   }
 
@@ -476,18 +772,16 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
   bool Signal() override { return Release(1, nullptr); }
 
   bool Release(uint32_t release_count, int* out_previous_count) {
-    {
-      auto lock = std::unique_lock<std::mutex>(mutex_);
-      if (release_count > maximum_count_ - count_) {
-        return false;
-      }
-      if (out_previous_count) {
-        *out_previous_count = count_;
-      }
-      count_ += release_count;
-      cond_.notify_all();
+    auto lock = std::unique_lock<std::mutex>(mutex_);
+    if (release_count > maximum_count_ - count_) {
+      return false;
     }
-    NotifyMultiWaiters();
+    if (out_previous_count) {
+      *out_previous_count = count_;
+    }
+    count_ += release_count;
+    cond_.notify_all();
+    NotifyWaitAny();
     return true;
   }
 
@@ -496,6 +790,7 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
   inline void post_execution() override {
     count_--;
     cond_.notify_all();
+    NotifyWaitAny();
   }
   uint32_t count_;
   const uint32_t maximum_count_;
@@ -514,23 +809,17 @@ class PosixCondition<Mutant> : public PosixConditionBase {
   bool Signal() override { return Release(); }
 
   bool Release() {
-    bool became_available = false;
-    {
+    if (owner_ == std::this_thread::get_id() && count_ > 0) {
       auto lock = std::unique_lock<std::mutex>(mutex_);
-      if (owner_ != std::this_thread::get_id() || count_ == 0) {
-        return false;
-      }
       --count_;
       // Free to be acquired by another thread
       if (count_ == 0) {
         cond_.notify_all();
-        became_available = true;
+        NotifyWaitAny();
       }
+      return true;
     }
-    if (became_available) {
-      NotifyMultiWaiters();
-    }
-    return true;
+    return false;
   }
 
   void* native_handle() const override { return const_cast<std::mutex&>(mutex_).native_handle(); }
@@ -556,12 +845,10 @@ class PosixCondition<Timer> : public PosixConditionBase {
   virtual ~PosixCondition() { Cancel(); }
 
   bool Signal() override {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      signal_ = true;
-      cond_.notify_all();
-    }
-    NotifyMultiWaiters();
+    std::lock_guard<std::mutex> lock(mutex_);
+    signal_ = true;
+    cond_.notify_all();
+    NotifyWaitAny();
     return true;
   }
 
@@ -737,12 +1024,22 @@ class PosixCondition<Thread> : public PosixConditionBase {
 #if REX_PLATFORM_MAC
       if (pthread_equal(thread_, pthread_self())) {
         pthread_setname_np(std::string(name).c_str());
+        // Every XThread/XHostThread self-names here before it enters its start
+        // routine, so this is the one place a thread's role is known while it
+        // can still set its own quality of service. Naming from ANOTHER thread
+        // is already a no-op above, and so is the QoS that would go with it.
+        ApplyQosForCurrentThreadName(name);
       }
 #else
       pthread_setname_np(thread_, std::string(name).c_str());
 #endif
 #if REX_PLATFORM_ANDROID
       SetAndroidPreApi26Name(name);
+      // Same hook as the Apple QoS map: a thread's role is known here, while
+      // it can still place itself. Naming from another thread places nothing.
+      if (pthread_equal(thread_, pthread_self())) {
+        ApplyPlacementForCurrentThreadName(name);
+      }
 #endif
     }
   }
@@ -882,7 +1179,14 @@ class PosixCondition<Thread> : public PosixConditionBase {
     if (result != 0) {
       REXSYS_WARN("QueueUserCallback: signal delivery failed ({})", result);
     }
+    // The signal alone does not reliably break a multi-handle scan's sleep, and
+    // no handle it watches has changed, so nothing else would wake it.
+    PosixConditionBase::NotifyWaitAnyUnconditional();
   }
+
+  // Lets an alertable wait block on the whole timeout and still return the
+  // moment a callback is queued, instead of waking every millisecond to look.
+  std::atomic<bool>* user_callback_flag() { return &has_pending_user_callbacks_; }
 
   bool DispatchQueuedUserCallbacks() {
     if (!has_pending_user_callbacks_.load(std::memory_order_acquire)) {
@@ -976,8 +1280,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
       exit_code_ = exit_code;
       signaled_ = true;
       cond_.notify_all();
+      NotifyWaitAny();
     }
-    NotifyMultiWaiters();
     if (is_current_thread) {
       pthread_exit(reinterpret_cast<void*>(exit_code));
     } else {
@@ -1053,17 +1357,16 @@ bool DispatchCurrentThreadUserCallback() {
   return current_thread_condition_ && current_thread_condition_->DispatchQueuedUserCallbacks();
 }
 
+std::atomic<bool>* CurrentThreadUserCallbackFlag() {
+  if (!current_thread_condition_) {
+    Thread::GetCurrentThread();
+  }
+  return current_thread_condition_ ? current_thread_condition_->user_callback_flag() : nullptr;
+}
+
 namespace {
 
-#if REX_PLATFORM_ANDROID
-// Multi-waits wake immediately through PosixConditionBase's shared notifier.
-// This slice only bounds delivery latency for callbacks that arrive through a
-// signal rather than a waited handle; 1 ms made idle audio waits consume most
-// of a CPU core on handheld SoCs.
-constexpr auto kAlertablePollSlice = std::chrono::milliseconds(8);
-#else
 constexpr auto kAlertablePollSlice = std::chrono::milliseconds(1);
-#endif
 
 class ScopedAlertableState {
  public:
@@ -1092,6 +1395,17 @@ std::chrono::steady_clock::time_point ComputeAlertableDeadline(std::chrono::mill
 bool HasAlertableTimeoutElapsed(std::chrono::steady_clock::time_point deadline) {
   return deadline != std::chrono::steady_clock::time_point::max() &&
          std::chrono::steady_clock::now() >= deadline;
+}
+
+std::chrono::milliseconds ComputeRemainingWaitTimeout(
+    std::chrono::steady_clock::time_point deadline) {
+  if (deadline == std::chrono::steady_clock::time_point::max()) {
+    return std::chrono::milliseconds::max();
+  }
+  auto remaining =
+      std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+  return remaining <= std::chrono::milliseconds::zero() ? std::chrono::milliseconds::zero()
+                                                        : remaining;
 }
 
 std::chrono::milliseconds ComputeAlertableWaitTimeout(
@@ -1218,11 +1532,16 @@ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wa
     conditions.push_back(&handle->condition());
   }
   if (!is_alertable) {
-    return PosixConditionBase::WaitMultiple(std::move(conditions), wait_all, timeout);
+    return PosixConditionBase::WaitMultiple(conditions, wait_all, timeout);
   }
 
   ScopedAlertableState alertable_state_guard(true);
   auto deadline = ComputeAlertableDeadline(timeout);
+  // With the flag in hand the wait returns as soon as a callback is queued, so
+  // it can be given the whole remaining timeout. Without it - a host thread with
+  // no condition of its own - fall back to slicing, which is correct but wakes
+  // a thousand times a second.
+  std::atomic<bool>* alert_flag = CurrentThreadUserCallbackFlag();
   while (true) {
     if (DispatchCurrentThreadUserCallback()) {
       return std::make_pair(WaitResult::kUserCallback, 0);
@@ -1230,8 +1549,9 @@ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wa
     if (HasAlertableTimeoutElapsed(deadline)) {
       return std::make_pair(WaitResult::kTimeout, 0);
     }
-    auto result = PosixConditionBase::WaitMultiple(std::vector<PosixConditionBase*>(conditions),
-                                                   wait_all, ComputeAlertableWaitTimeout(deadline));
+    auto slice = alert_flag != nullptr ? ComputeRemainingWaitTimeout(deadline)
+                                       : ComputeAlertableWaitTimeout(deadline);
+    auto result = PosixConditionBase::WaitMultiple(conditions, wait_all, slice, alert_flag);
     if (result.first != WaitResult::kTimeout) {
       return result;
     }
@@ -1399,6 +1719,22 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
 #endif
   set_current_thread_name("");
 
+#if defined(__APPLE__)
+  // Guest threads carry the game's own work - simulation, streaming,
+  // decompression - and a thread created without an explicit quality of
+  // service is left for the scheduler to place. On a big.LITTLE Apple SoC
+  // (the A15 has two performance cores against four efficiency ones) that
+  // routinely means an efficiency core, where the same work takes several
+  // times longer. That shows up as the world failing to stream in rather than
+  // as a slow frame, because the stall is on a guest thread the renderer is
+  // waiting for.
+  //
+  // USER_INITIATED rather than USER_INTERACTIVE: this is work the player is
+  // waiting on, but the main thread and the presenter are what must never be
+  // preempted. The decode workers deliberately stay at UTILITY.
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+
   auto start_data = static_cast<ThreadStartData*>(parameter);
   assert_not_null(start_data);
   assert_not_null(start_data->thread_obj);
@@ -1413,8 +1749,16 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
   {
     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
     thread->handle_.state_ = create_suspended ? State::kSuspended : State::kRunning;
-    // Publish the suspend count before waking WaitStarted callers. Otherwise
-    // an early Resume can observe zero, return, and be overwritten with one.
+    // The suspend count MUST be published in the same critical section that
+    // announces the thread has started. It used to be set in a second lock
+    // scope below, which left a window: Resume() waits for the start signal
+    // and then bails out with false if the count is still zero, so a Resume
+    // landing in that window did nothing at all - and the thread went on to
+    // set the count to 1 and wait for a resume that had already come and gone.
+    // The thread then never ran a single instruction. On iOS that is the boot
+    // that sits on a black screen with the FPS counter reading "--", because
+    // the guest main thread never starts; measured at roughly one launch in
+    // four, with the failure visible as XThread::Resume returning C0000001.
     if (create_suspended) {
       thread->handle_.suspend_count_ = 1;
     }
@@ -1439,8 +1783,8 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
     thread->handle_.exit_code_ = 0;
     thread->handle_.signaled_ = true;
     thread->handle_.cond_.notify_all();
+    thread->handle_.NotifyWaitAny();
   }
-  thread->handle_.NotifyMultiWaiters();
 
   current_thread_ = nullptr;
   current_thread_condition_ = nullptr;
@@ -1502,6 +1846,7 @@ void Thread::Exit(int exit_code) {
 void set_current_thread_name(const std::string_view name) {
 #if REX_PLATFORM_MAC
   pthread_setname_np(std::string(name).c_str());
+  ApplyQosForCurrentThreadName(name);
 #else
   pthread_setname_np(pthread_self(), std::string(name).c_str());
 #endif
@@ -1509,6 +1854,7 @@ void set_current_thread_name(const std::string_view name) {
   if (!android_pthread_getname_np_ && current_thread_) {
     current_thread_->condition().SetAndroidPreApi26Name(name);
   }
+  ApplyPlacementForCurrentThreadName(name);
 #endif
 }
 

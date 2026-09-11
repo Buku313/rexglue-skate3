@@ -12,10 +12,10 @@
 #include <rex/graphics/video_mode_util.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
-#include <rex/ui/surface_sdl.h>
 #if REX_PLATFORM_ANDROID
 #include <rex/ui/surface_android.h>
-#include <SDL3/SDL_properties.h>
+#else
+#include <rex/ui/surface_sdl.h>
 #endif
 #include <rex/ui/virtual_key.h>
 
@@ -349,16 +349,82 @@ SDLWindow::~SDLWindow() {
   if (window_) {
     WindowMap().erase(SDL_GetWindowID(window_));
   }
+#if REX_PLATFORM_MAC
   if (metal_view_) {
     SDL_Metal_DestroyView(metal_view_);
     metal_view_ = nullptr;
     metal_layer_ = nullptr;
   }
+#endif
   if (window_) {
     SDL_DestroyWindow(window_);
     window_ = nullptr;
   }
 }
+
+// Reads the surface's real presentability out of SDL rather than inferring it
+// from an event, because SDL_EVENT_WINDOW_EXPOSED is also what RequestPaintImpl
+// pushes for its own paint requests. Returns whether the state changed.
+//
+// Deliberately does not consider the iOS background state: that arrives through
+// the lifecycle watch, which SDL_GetWindowFlags knows nothing about, and it
+// must not be undone by a window event arriving afterwards. On iOS the flags
+// checked here are never set anyway.
+bool SDLWindow::RefreshSurfacePresentableFromWindowFlags() {
+  if (!window_) {
+    return false;
+  }
+  constexpr SDL_WindowFlags kCannotVendDrawable =
+      SDL_WINDOW_OCCLUDED | SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED;
+  const SDL_WindowFlags flags = SDL_GetWindowFlags(window_);
+  const bool presentable = (flags & kCannotVendDrawable) == 0;
+  if (!SetSurfacePresentable(presentable)) {
+    return false;
+  }
+  // Logged because "did the gate actually fire?" is the only way to tell a fix
+  // from a coincidence, and the answer is not otherwise visible anywhere.
+  REXLOG_INFO("presentation {}: window flags {:#x}{}{}{}", presentable ? "resumed" : "suspended",
+              uint64_t(flags), (flags & SDL_WINDOW_OCCLUDED) ? " occluded" : "",
+              (flags & SDL_WINDOW_HIDDEN) ? " hidden" : "",
+              (flags & SDL_WINDOW_MINIMIZED) ? " minimized" : "");
+  return true;
+}
+
+void SDLWindow::SetAllSurfacesPresentable(bool presentable, const char* reason) {
+  bool any_changed = false;
+  for (auto& [window_id, window] : WindowMap()) {
+    if (window->SetSurfacePresentable(presentable)) {
+      any_changed = true;
+      // Coming back, ask for a repaint - nothing else will, since the paints
+      // that would have been requested while gated were dropped. RequestPaint
+      // is already a no-op without a presenter surface.
+      if (presentable) {
+        window->RequestPaint();
+      }
+    }
+  }
+  if (any_changed) {
+    REXLOG_INFO("presentation {}: {}", presentable ? "resumed" : "suspended", reason);
+  }
+}
+
+#if REX_PLATFORM_ANDROID
+void SDLWindow::DetachAllSurfaces(const char* reason) {
+  for (auto& [window_id, window] : WindowMap()) {
+    window->OnSurfaceChanged(false);
+  }
+  REXLOG_INFO("surface detached from every window: {}", reason);
+}
+
+void SDLWindow::ReattachAllSurfaces(const char* reason) {
+  for (auto& [window_id, window] : WindowMap()) {
+    window->OnSurfaceChanged(true);
+    // Nothing else will ask: the paints requested while detached were dropped.
+    window->RequestPaint();
+  }
+  REXLOG_INFO("surface reattached to every window: {}", reason);
+}
+#endif
 
 void SDLWindow::HandleSDLEvent(const SDL_Event& event) {
   SDL_WindowID window_id = 0;
@@ -366,6 +432,9 @@ void SDLWindow::HandleSDLEvent(const SDL_Event& event) {
     case SDL_EVENT_WINDOW_SHOWN:
     case SDL_EVENT_WINDOW_HIDDEN:
     case SDL_EVENT_WINDOW_EXPOSED:
+    case SDL_EVENT_WINDOW_OCCLUDED:
+    case SDL_EVENT_WINDOW_MINIMIZED:
+    case SDL_EVENT_WINDOW_RESTORED:
     case SDL_EVENT_WINDOW_MOVED:
     case SDL_EVENT_WINDOW_RESIZED:
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -431,6 +500,13 @@ bool SDLWindow::OpenImpl() {
   if (IsFullscreen()) {
     flags |= SDL_WINDOW_FULLSCREEN;
   }
+#if REX_PLATFORM_ANDROID
+  // The presenter builds a VkSurfaceKHR from this window's ANativeWindow, so
+  // SDL must set the surface up for Vulkan rather than GLES. Android windows
+  // are always full-screen and non-resizable in the desktop sense.
+  flags |= SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN;
+  flags &= ~SDL_WindowFlags(SDL_WINDOW_RESIZABLE);
+#endif
 
   window_ = SDL_CreateWindow(GetTitle().c_str(), int(GetDesiredLogicalWidth()),
                              int(GetDesiredLogicalHeight()), flags);
@@ -441,7 +517,7 @@ bool SDLWindow::OpenImpl() {
 
   WindowMap().emplace(SDL_GetWindowID(window_), this);
 
-#if !REX_PLATFORM_ANDROID
+#if REX_PLATFORM_MAC
   metal_view_ = SDL_Metal_CreateView(window_);
   if (!metal_view_) {
     REXLOG_ERROR("SDLWindow: Failed to create Metal view: {}", SDL_GetError());
@@ -483,11 +559,13 @@ void SDLWindow::RequestCloseImpl() {
   OnBeforeClose(destruction_receiver);
   if (!destruction_receiver.IsWindowDestroyed()) {
     RemoveCursorAutoHideTimer();
+#if REX_PLATFORM_MAC
     if (metal_view_) {
       SDL_Metal_DestroyView(metal_view_);
       metal_view_ = nullptr;
       metal_layer_ = nullptr;
     }
+#endif
     if (window_) {
       WindowMap().erase(SDL_GetWindowID(window_));
       SDL_DestroyWindow(window_);
@@ -548,10 +626,21 @@ void SDLWindow::FocusImpl() {
 
 std::unique_ptr<Surface> SDLWindow::CreateSurfaceImpl(Surface::TypeFlags allowed_types) {
 #if REX_PLATFORM_ANDROID
-  if (!(allowed_types & Surface::kTypeFlag_AndroidNativeWindow)) return nullptr;
+  if (!(allowed_types & Surface::kTypeFlag_AndroidNativeWindow)) {
+    return nullptr;
+  }
+  // SDL owns the Android window; the presenter needs the ANativeWindow behind
+  // it to create a VkAndroidSurfaceKHR.
   auto* native_window = static_cast<ANativeWindow*>(SDL_GetPointerProperty(
       SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
-  return native_window ? std::make_unique<AndroidNativeWindowSurface>(native_window) : nullptr;
+  if (!native_window) {
+    // Not an error while the activity is in the background: SDL clears the
+    // pointer when Android destroys the surface and stores a new one when the
+    // activity returns, at which point ReattachAllSurfaces asks again.
+    REXLOG_WARN("SDLWindow: no ANativeWindow behind the SDL window yet");
+    return nullptr;
+  }
+  return std::make_unique<AndroidNativeWindowSurface>(native_window);
 #else
   if (!(allowed_types & Surface::kTypeFlag_SDLMetalView)) {
     return nullptr;
@@ -580,7 +669,28 @@ void SDLWindow::HandleEvent(const SDL_Event& event) {
   switch (event.type) {
     case SDL_EVENT_WINDOW_EXPOSED:
       paint_event_queued_.store(false, std::memory_order_release);
+      // Do NOT simply open the gate here. RequestPaintImpl pushes a SYNTHETIC
+      // event of this same type for every paint request, so trusting the event
+      // would have the app re-opening its own gate every frame - the occlusion
+      // gate would never hold. Ask the window system for the real state
+      // instead, which is correct whether this event was SDL's or ours.
+      RefreshSurfacePresentableFromWindowFlags();
       OnPaint();
+      break;
+    // A fully occluded or hidden CAMetalLayer does not vend drawables, and
+    // -[CAMetalLayer nextDrawable] BLOCKS rather than failing when asked - see
+    // Window::IsSurfacePresentable(). The vendored imgui Metal backend carries
+    // the same rule for the same reason.
+    case SDL_EVENT_WINDOW_OCCLUDED:
+    case SDL_EVENT_WINDOW_HIDDEN:
+    case SDL_EVENT_WINDOW_MINIMIZED:
+      SetSurfacePresentable(false);
+      break;
+    case SDL_EVENT_WINDOW_SHOWN:
+    case SDL_EVENT_WINDOW_RESTORED:
+      if (RefreshSurfacePresentableFromWindowFlags()) {
+        RequestPaint();
+      }
       break;
     case SDL_EVENT_WINDOW_RESIZED:
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -589,6 +699,11 @@ void SDLWindow::HandleEvent(const SDL_Event& event) {
       HandleSizeUpdate(destruction_receiver);
       break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
+      // Focus is unambiguous evidence that we are frontmost and the layer can
+      // vend again, and it arrives on paths the lifecycle events miss.
+      if (SetSurfacePresentable(true)) {
+        RequestPaint();
+      }
       OnFocusUpdate(true, destruction_receiver);
       break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
