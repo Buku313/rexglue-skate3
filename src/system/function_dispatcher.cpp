@@ -138,7 +138,7 @@ bool RecoverKnownSkate3InvalidCallback(PPCContext& ctx, uint8_t* base) {
 
 }  // namespace
 
-REXCVAR_DEFINE_BOOL(guest_fatal_invalid_call, false, "CPU",
+REXCVAR_DEFINE_BOOL(guest_fatal_invalid_call, true, "CPU",
                     "Abort on an invalid guest call instead of logging and returning");
 
 static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* base) {
@@ -168,8 +168,8 @@ static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* base) {
     REX_FATAL("Invalid guest function {:08X} at lr {:08X}", ctx.last_indirect_target,
               static_cast<uint32_t>(ctx.lr));
   }
-  // Andrew's non-fatal compatibility behavior, with bounded logging. Keep
-  // Buku's exact-call-site recoveries above; they also initialize outputs.
+  // Explicit diagnostic opt-out only. Unknown calls have no return-value
+  // contract; the default must stop instead of propagating stale registers.
   static std::atomic<uint64_t> invalid_calls{0};
   const uint64_t n = invalid_calls.fetch_add(1, std::memory_order_relaxed);
   if (n < 8 || (n & (n - 1)) == 0) {

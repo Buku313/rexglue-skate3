@@ -56,14 +56,12 @@ VulkanSubmissionTracker::FenceAcquisition::~FenceAcquisition() {
 }
 
 void VulkanSubmissionTracker::Shutdown() {
-  // Bounded like every other wait now, so quitting a wedged app does not hang
-  // on the way out. The fences below are then destroyed while possibly still
-  // in use, which is invalid in principle - but this is teardown, the device
-  // goes with it, and a quit that never returns is worse.
+  // A failed bounded wait does not transfer ownership back from the GPU.
+  // Abort without unwinding or destroying pending resources. Returning here
+  // would let owning destructors continue freeing the same device's resources.
   if (!AwaitAllSubmissionsCompletion()) {
-    REXLOG_WARN(
-        "vulkan: shutting down with submissions still outstanding - their fences never "
-        "signalled. Destroying them anyway; the device is going away with them.");
+    REX_FATAL("vulkan: GPU completion failed during shutdown; stopping before "
+              "destroying fences that may still be in use");
   }
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();

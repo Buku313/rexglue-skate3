@@ -1596,27 +1596,19 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
 }
 
 VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
-  // False means a fence never signalled and we stopped waiting rather than
-  // wedging the process. The GPU may still own everything that submission
-  // referenced, so nothing below may be destroyed - it is held instead.
-  bool all_submissions_completed = true;
-  if (swapchain != VK_NULL_HANDLE) {
-    all_submissions_completed = submission_tracker.AwaitAllSubmissionsCompletion();
+  // Do not return a swapchain for destruction while submissions still use it.
+  // A timeout is not GPU completion. Abort without unwinding, so callers and
+  // owning destructors cannot continue releasing this live resource group.
+  if (swapchain != VK_NULL_HANDLE &&
+      !submission_tracker.AwaitAllSubmissionsCompletion()) {
+    REX_FATAL("vulkan: GPU completion failed during swapchain retirement; "
+              "stopping before destroying resources that may still be in use");
   }
   const VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
-  if (all_submissions_completed) {
-    for (const SwapchainFramebuffer& framebuffer : swapchain_framebuffers) {
-      dfn.vkDestroyFramebuffer(device, framebuffer.framebuffer, nullptr);
-      dfn.vkDestroyImageView(device, framebuffer.image_view, nullptr);
-    }
-  } else {
-    REXLOG_WARN(
-        "vulkan: retiring a swapchain whose submissions have not all completed - holding {} "
-        "framebuffers rather than destroying them, because the GPU may still be reading them.",
-        swapchain_framebuffers.size());
-    retired_framebuffers.insert(retired_framebuffers.end(), swapchain_framebuffers.begin(),
-                                swapchain_framebuffers.end());
+  for (const SwapchainFramebuffer& framebuffer : swapchain_framebuffers) {
+    dfn.vkDestroyFramebuffer(device, framebuffer.framebuffer, nullptr);
+    dfn.vkDestroyImageView(device, framebuffer.image_view, nullptr);
   }
   swapchain_framebuffers.clear();
   // The retired swapchain may still have presents in flight, and
