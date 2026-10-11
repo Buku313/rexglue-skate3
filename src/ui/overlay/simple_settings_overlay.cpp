@@ -38,8 +38,35 @@ namespace {
 
 #if REX_PLATFORM_ANDROID
 constexpr std::array<int32_t, 1> kResolutionScales = {1};
-constexpr std::array<const char*, 2> kAndroidQualityProfileLabels = {
-    "RG406V / Performance", "High-End / Quality"};
+constexpr std::array<const char*, 3> kAndroidQualityProfileLabels = {
+    "RG406V / Performance", "High-End / Quality", "Custom"};
+// Custom-profile 3D scene target sizes (16:9, even dimensions; the renderer
+// masks with & ~1u). The height is what the scene-cap cvar stores; widths
+// are informational and derived from the 16:9 output shape at render time.
+constexpr std::array<const char*, 8> kAndroidSceneResLabels = {
+    "512 x 288 (Performance)", "640 x 360",  "768 x 432",
+    "854 x 480",               "960 x 540",  "1088 x 612",
+    "1152 x 648",              "1280 x 720 (Quality)"};
+constexpr std::array<int32_t, 8> kAndroidSceneResHeights = {
+    288, 360, 432, 480, 540, 612, 648, 720};
+// Custom-profile decoded-texture size cap (skate3_android_texture_size_cap).
+constexpr std::array<const char*, 4> kAndroidTextureCapLabels = {
+    "Handheld (128)", "Balanced (256)", "High (512)", "Ultra (1024)"};
+constexpr std::array<int32_t, 4> kAndroidTextureCaps = {128, 256, 512, 1024};
+// Ambient NPC/traffic update pacing (skate3_native_render_lw_update_refresh):
+// each entity advances every Nth frame, phase-spread so no single frame takes
+// the whole simulation cost.
+constexpr std::array<const char*, 4> kNpcUpdateRateLabels = {
+    "Every Frame (Original)", "Every 2nd Frame", "Every 3rd Frame",
+    "Every 4th Frame"};
+constexpr std::array<int32_t, 4> kNpcUpdateRates = {1, 2, 3, 4};
+// Guest static draw-list rebuild pacing
+// (skate3_native_render_guest_static_refresh): cached static lists are
+// replayed between rebuilds; per-frame dynamic contexts are exempt.
+constexpr std::array<const char*, 4> kWorldRefreshLabels = {
+    "Every Frame (Original)", "Every 2nd Frame", "Every 4th Frame",
+    "Every 8th Frame (Handheld)"};
+constexpr std::array<int32_t, 4> kWorldRefreshRates = {1, 2, 4, 8};
 #else
 constexpr std::array<int32_t, 3> kResolutionScales = {1, 2, 3};
 constexpr std::array<const char*, 3> kResolutionLabels = {"720p (1x)", "1440p (2x)",
@@ -47,10 +74,12 @@ constexpr std::array<const char*, 3> kResolutionLabels = {"720p (1x)", "1440p (2
 #endif
 constexpr std::array<const char*, 3> kAspectRatioLabels = {
     "16:9 (Safe)", "4:3 Native", "Ultrawide (Experimental)"};
-constexpr std::array<double, 6> kFrameCapRates = {60.0, 90.0, 120.0, 144.0, 165.0, 240.0};
-constexpr std::array<const char*, 7> kFrameCapLabels = {"Unlimited", "60 FPS",  "90 FPS",
-                                                        "120 FPS",   "144 FPS", "165 FPS",
-                                                        "240 FPS"};
+constexpr std::array<double, 10> kFrameCapRates = {30.0,  40.0,  45.0,  50.0,  60.0,
+                                                   90.0,  120.0, 144.0, 165.0, 240.0};
+constexpr std::array<const char*, 11> kFrameCapLabels = {"Unlimited", "30 FPS",  "40 FPS",
+                                                         "45 FPS",    "50 FPS",  "60 FPS",
+                                                         "90 FPS",    "120 FPS", "144 FPS",
+                                                         "165 FPS",   "240 FPS"};
 constexpr std::array<std::string_view, 7> kCoreSimpleSettingsCvars = {
     "resolution_scale",
     "draw_resolution_scale_x",
@@ -62,8 +91,18 @@ constexpr std::array<std::string_view, 7> kCoreSimpleSettingsCvars = {
 // Optional cvars persisted when the host defines them (HasCvar-gated: app
 // cvars like the native-renderer knobs don't exist in every embedder, and
 // backend/platform cvars don't exist in every build).
-constexpr std::array<std::string_view, 27> kOptionalSimpleSettingsCvars = {
+constexpr std::array<std::string_view, 37> kOptionalSimpleSettingsCvars = {
     "skate3_native_render_scene",
+    "skate3_android_texture_size_cap",
+    "skate3_native_render_lw_update_refresh",
+    "skate3_native_render_guest_static_refresh",
+    "skate3_native_render_scene_ambient_npcs",
+    "skate3_native_render_scene_handheld_potato",
+    "skate3_native_render_scene_lightmaps",
+    "skate3_native_render_scene_macro",
+    "skate3_native_render_scene_decals",
+    "skate3_android_scene_width_cap",
+    "skate3_android_scene_height_cap",
     "skate3_native_render_scene_msaa",
     "skate3_native_render_scene_shadows",
     "skate3_native_render_scene_shadow_tile",
@@ -340,6 +379,79 @@ int AndroidQualityProfileIndexFromCvar() {
                    rex::cvar::Query<int32_t>("skate3_android_quality_profile"),
                    0, static_cast<int>(kAndroidQualityProfileLabels.size()) - 1)
              : 0;
+}
+
+// Nearest option to the custom-profile height cap (0 = the 720 fallback).
+int AndroidSceneResIndexFromCvar() {
+  if (!HasCvar("skate3_android_scene_height_cap")) {
+    return static_cast<int>(kAndroidSceneResHeights.size()) - 1;
+  }
+  int32_t height = rex::cvar::Query<int32_t>("skate3_android_scene_height_cap");
+  if (height <= 0) {
+    height = 720;
+  }
+  int best = 0;
+  int32_t best_delta = 100000;
+  for (int i = 0; i < static_cast<int>(kAndroidSceneResHeights.size()); ++i) {
+    const int32_t delta = kAndroidSceneResHeights[i] > height
+                              ? kAndroidSceneResHeights[i] - height
+                              : height - kAndroidSceneResHeights[i];
+    if (delta < best_delta) {
+      best = i;
+      best_delta = delta;
+    }
+  }
+  return best;
+}
+
+int NpcUpdateRateIndexFromCvar() {
+  if (!HasCvar("skate3_native_render_lw_update_refresh")) {
+    return 0;
+  }
+  const int32_t rate = std::clamp(
+      rex::cvar::Query<int32_t>("skate3_native_render_lw_update_refresh"), 1,
+      kNpcUpdateRates[kNpcUpdateRates.size() - 1]);
+  for (int i = 0; i < static_cast<int>(kNpcUpdateRates.size()); ++i) {
+    if (kNpcUpdateRates[i] >= rate) {
+      return i;
+    }
+  }
+  return static_cast<int>(kNpcUpdateRates.size()) - 1;
+}
+
+int WorldRefreshIndexFromCvar() {
+  if (!HasCvar("skate3_native_render_guest_static_refresh")) {
+    return 0;
+  }
+  const int32_t rate = std::clamp(
+      rex::cvar::Query<int32_t>("skate3_native_render_guest_static_refresh"),
+      1, kWorldRefreshRates[kWorldRefreshRates.size() - 1]);
+  for (int i = 0; i < static_cast<int>(kWorldRefreshRates.size()); ++i) {
+    if (kWorldRefreshRates[i] >= rate) {
+      return i;
+    }
+  }
+  return static_cast<int>(kWorldRefreshRates.size()) - 1;
+}
+
+int AndroidTextureCapIndexFromCvar() {
+  if (!HasCvar("skate3_android_texture_size_cap")) {
+    return 0;
+  }
+  const int32_t cap =
+      rex::cvar::Query<int32_t>("skate3_android_texture_size_cap");
+  int best = 0;
+  int32_t best_delta = 100000;
+  for (int i = 0; i < static_cast<int>(kAndroidTextureCaps.size()); ++i) {
+    const int32_t delta = kAndroidTextureCaps[i] > cap
+                              ? kAndroidTextureCaps[i] - cap
+                              : cap - kAndroidTextureCaps[i];
+    if (delta < best_delta) {
+      best = i;
+      best_delta = delta;
+    }
+  }
+  return best;
 }
 #endif
 
@@ -1059,6 +1171,22 @@ void SimpleSettingsDialog::LoadSettingsFromCvars() {
   resolution_scale_index_ = ResolutionIndexFromCvar();
 #if REX_PLATFORM_ANDROID
   android_quality_profile_index_ = AndroidQualityProfileIndexFromCvar();
+  android_scene_res_index_ = AndroidSceneResIndexFromCvar();
+  android_texture_cap_index_ = AndroidTextureCapIndexFromCvar();
+  npc_update_rate_index_ = NpcUpdateRateIndexFromCvar();
+  world_refresh_index_ = WorldRefreshIndexFromCvar();
+  ambient_npcs_ = !HasCvar("skate3_native_render_scene_ambient_npcs") ||
+                  rex::cvar::Query<bool>("skate3_native_render_scene_ambient_npcs");
+  world_detail_full_ =
+      HasCvar("skate3_native_render_scene_handheld_potato") &&
+      !rex::cvar::Query<bool>("skate3_native_render_scene_handheld_potato");
+  world_texture_layers_ =
+      (HasCvar("skate3_native_render_scene_lightmaps") &&
+       rex::cvar::Query<bool>("skate3_native_render_scene_lightmaps")) ||
+      (HasCvar("skate3_native_render_scene_macro") &&
+       rex::cvar::Query<bool>("skate3_native_render_scene_macro")) ||
+      (HasCvar("skate3_native_render_scene_decals") &&
+       rex::cvar::Query<bool>("skate3_native_render_scene_decals"));
 #endif
   frame_cap_index_ = FrameCapIndexFromCvar();
   if (HasCvar("skate3_display_aspect_mode")) {
@@ -1407,8 +1535,10 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
             "RG406V / Performance keeps the verified 288-line low-power "
             "renderer. High-End / Quality currently tests the same verified "
             "scene feature set at a 720-line target so black-screen reports can "
-            "be isolated from optional scene features. Requires Apply "
-            "& Restart.";
+            "be isolated from optional scene features. Custom starts from your "
+            "current settings and lets you pick the scene resolution, world "
+            "detail and renderer features yourself - presets stop overriding "
+            "them. Requires Apply & Restart.";
         for (const char* label : kAndroidQualityProfileLabels) {
           row.options.push_back(label);
         }
@@ -1422,31 +1552,67 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
         row.kind = RowSpec::kEnum;
 #if REX_PLATFORM_ANDROID
         row.label = "3D Scene Resolution";
-        row.desc =
-            "The internal 3D resolution selected by the staged Android device "
-            "profile. Menus and the HUD remain at the full output resolution.";
-        const bool high_end = std::clamp(android_quality_profile_index_, 0, 1) == 1;
-        const uint32_t width_cap = high_end ? 1280u : 512u;
-        const uint32_t height_cap = high_end ? 720u : 288u;
-        double aspect = 16.0 / 9.0;
-        if (aspect_ratio_index_ == 1) {
-          aspect = 4.0 / 3.0;
-        } else if (aspect_ratio_index_ == 2) {
-          const ImVec2 display = ImGui::GetIO().DisplaySize;
-          const double host_aspect =
-              display.y > 0.0f ? double(display.x) / double(display.y) : 0.0;
-          aspect = host_aspect > (16.0 / 9.0) ? host_aspect : (21.0 / 9.0);
+        const bool custom_profile =
+            std::clamp(android_quality_profile_index_, 0, 2) == 2 &&
+            HasCvar("skate3_android_scene_height_cap");
+        if (custom_profile) {
+          // Custom profile: a real selector driving the hot-reload scene-cap
+          // cvars; the renderer rebuilds its targets on the next frame.
+          row.desc =
+              "Internal 3D resolution for the Custom profile. Menus and the "
+              "HUD remain at the full output resolution. Applies immediately; "
+              "lower is faster. 960 x 540 is a good middle ground between the "
+              "Performance and Quality targets.";
+          for (const char* label : kAndroidSceneResLabels) {
+            row.options.push_back(label);
+          }
+          row.index = &android_scene_res_index_;
+          row.on_enum_change = [this](int value) {
+            constexpr std::array<int32_t, 8> kWidths = {512, 640,  768,  854,
+                                                        960, 1088, 1152, 1280};
+            android_scene_res_index_ = std::clamp(
+                value, 0, static_cast<int>(kAndroidSceneResHeights.size()) - 1);
+            rex::cvar::SetFlagByName(
+                "skate3_android_scene_height_cap",
+                std::to_string(kAndroidSceneResHeights[android_scene_res_index_]));
+            rex::cvar::SetFlagByName(
+                "skate3_android_scene_width_cap",
+                std::to_string(kWidths[android_scene_res_index_]));
+            SaveSimpleSettingsConfig(config_path_);
+          };
+          row.reset = [this] {
+            android_scene_res_index_ = 4;  // 960 x 540
+            rex::cvar::SetFlagByName("skate3_android_scene_height_cap", "540");
+            rex::cvar::SetFlagByName("skate3_android_scene_width_cap", "960");
+            SaveSimpleSettingsConfig(config_path_);
+          };
+        } else {
+          row.desc =
+              "The internal 3D resolution selected by the staged Android device "
+              "profile. Menus and the HUD remain at the full output resolution.";
+          const bool high_end = std::clamp(android_quality_profile_index_, 0, 2) >= 1;
+          const uint32_t width_cap = high_end ? 1280u : 512u;
+          const uint32_t height_cap = high_end ? 720u : 288u;
+          double aspect = 16.0 / 9.0;
+          if (aspect_ratio_index_ == 1) {
+            aspect = 4.0 / 3.0;
+          } else if (aspect_ratio_index_ == 2) {
+            const ImVec2 display = ImGui::GetIO().DisplaySize;
+            const double host_aspect =
+                display.y > 0.0f ? double(display.x) / double(display.y) : 0.0;
+            aspect = host_aspect > (16.0 / 9.0) ? host_aspect : (21.0 / 9.0);
+          }
+          uint32_t scene_height = height_cap;
+          uint32_t scene_width = uint32_t(double(scene_height) * aspect + 0.5);
+          if (scene_width > width_cap) {
+            scene_width = width_cap;
+            scene_height = uint32_t(double(scene_width) / aspect + 0.5);
+          }
+          scene_width = std::max(scene_width & ~1u, 2u);
+          scene_height = std::max(scene_height & ~1u, 2u);
+          row.options.push_back(std::to_string(scene_width) + " x " +
+                                std::to_string(scene_height));
         }
-        uint32_t scene_height = height_cap;
-        uint32_t scene_width = uint32_t(double(scene_height) * aspect + 0.5);
-        if (scene_width > width_cap) {
-          scene_width = width_cap;
-          scene_height = uint32_t(double(scene_width) / aspect + 0.5);
-        }
-        scene_width = std::max(scene_width & ~1u, 2u);
-        scene_height = std::max(scene_height & ~1u, 2u);
-        row.options.push_back(std::to_string(scene_width) + " x " +
-                              std::to_string(scene_height));
 #else
         row.label = "Render Scale";
         row.desc =
@@ -1585,6 +1751,196 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
         row.reset = [this] { tearing_ = TearingDefault(); };
         rows.push_back(std::move(row));
       }
+#if REX_PLATFORM_ANDROID
+      // Custom-profile world section: what the world contains first (detail,
+      // NPCs, texture layers), then how often it updates. All rows drive
+      // hot-reload cvars and persist through the settings file; shown for
+      // the staged Custom selection so choices can be made before the
+      // profile restart.
+      if (std::clamp(android_quality_profile_index_, 0, 2) == 2) {
+        header("World");
+      }
+      if (std::clamp(android_quality_profile_index_, 0, 2) == 2 &&
+          HasCvar("skate3_native_render_scene_handheld_potato")) {
+        RowSpec row;
+        row.kind = RowSpec::kEnum;
+        row.label = "World Detail";
+        row.desc =
+            "Simplified removes vegetation, world clutter, ambient "
+            "pedestrians/traffic and small props, flattens secondary world "
+            "textures and skips building the shadow render pipelines "
+            "entirely, so shadow settings only take effect on Full (the "
+            "handheld profile look). Full restores that content at a real "
+            "GPU/CPU cost; restored grass/foliage can shimmer at low scene "
+            "resolutions. Content already removed comes back as areas "
+            "re-stream while you skate; restart for a clean apply.";
+        row.options = {"Simplified (fast)", "Full"};
+        row.flag = &world_detail_full_;
+        row.on_enum_change = [this](int value) {
+          world_detail_full_ = value != 0;
+          SetBoolCvar("skate3_native_render_scene_handheld_potato",
+                      !world_detail_full_);
+          SaveSimpleSettingsConfig(config_path_);
+        };
+        row.reset = [this] {
+          world_detail_full_ = false;
+          SetBoolCvar("skate3_native_render_scene_handheld_potato", true);
+          SaveSimpleSettingsConfig(config_path_);
+        };
+        rows.push_back(std::move(row));
+      }
+      if (std::clamp(android_quality_profile_index_, 0, 2) == 2 &&
+          HasCvar("skate3_native_render_scene_ambient_npcs")) {
+        RowSpec row;
+        row.kind = RowSpec::kEnum;
+        row.label = "Pedestrians & Traffic";
+        row.desc =
+            "Ambient pedestrians and traffic in the world. Off removes them "
+            "and skips their per-frame capture cost; the player, other "
+            "skaters and mission objects are never affected, and the "
+            "underlying simulation keeps running so gameplay is unchanged. "
+            "Applies immediately.";
+        row.options = {"Off", "On"};
+        row.flag = &ambient_npcs_;
+        row.on_enum_change = [this](int value) {
+          ambient_npcs_ = value != 0;
+          SetBoolCvar("skate3_native_render_scene_ambient_npcs",
+                      ambient_npcs_);
+          SaveSimpleSettingsConfig(config_path_);
+        };
+        row.reset = [this] {
+          ambient_npcs_ = true;
+          SetBoolCvar("skate3_native_render_scene_ambient_npcs", true);
+          SaveSimpleSettingsConfig(config_path_);
+        };
+        rows.push_back(std::move(row));
+      }
+      if (std::clamp(android_quality_profile_index_, 0, 2) == 2 &&
+          HasCvar("skate3_native_render_scene_lightmaps")) {
+        RowSpec row;
+        row.kind = RowSpec::kEnum;
+        row.label = "World Texture Layers";
+        row.desc =
+            "Secondary world material layers: baked lighting, large-scale "
+            "grime/weathering overlays and graffiti/decal art. Off keeps only "
+            "the base color textures (the handheld profile look). Applies "
+            "immediately.";
+        row.options = {"Base Color Only", "Full"};
+        row.flag = &world_texture_layers_;
+        row.on_enum_change = [this](int value) {
+          world_texture_layers_ = value != 0;
+          SetBoolCvar("skate3_native_render_scene_lightmaps", world_texture_layers_);
+          SetBoolCvar("skate3_native_render_scene_macro", world_texture_layers_);
+          SetBoolCvar("skate3_native_render_scene_decals", world_texture_layers_);
+          SaveSimpleSettingsConfig(config_path_);
+        };
+        row.reset = [this] {
+          world_texture_layers_ = false;
+          SetBoolCvar("skate3_native_render_scene_lightmaps", false);
+          SetBoolCvar("skate3_native_render_scene_macro", false);
+          SetBoolCvar("skate3_native_render_scene_decals", false);
+          SaveSimpleSettingsConfig(config_path_);
+        };
+        rows.push_back(std::move(row));
+      }
+      if (std::clamp(android_quality_profile_index_, 0, 2) == 2 &&
+          HasCvar("skate3_android_texture_size_cap")) {
+        RowSpec row;
+        row.kind = RowSpec::kEnum;
+        row.label = "Texture Quality";
+        row.desc =
+            "Largest size compressed world and character textures are decoded "
+            "at. Handheld (128) is the verified low-memory budget; higher "
+            "values are much sharper and cost memory and streaming time "
+            "(each step is 4x the bytes per texture). Applies to textures as "
+            "they stream in - skate around or restart to see the full "
+            "effect.";
+        for (const char* label : kAndroidTextureCapLabels) {
+          row.options.push_back(label);
+        }
+        row.index = &android_texture_cap_index_;
+        row.on_enum_change = [this](int value) {
+          android_texture_cap_index_ = std::clamp(
+              value, 0, static_cast<int>(kAndroidTextureCaps.size()) - 1);
+          rex::cvar::SetFlagByName(
+              "skate3_android_texture_size_cap",
+              std::to_string(kAndroidTextureCaps[android_texture_cap_index_]));
+          SaveSimpleSettingsConfig(config_path_);
+        };
+        row.reset = [this] {
+          android_texture_cap_index_ = 0;
+          rex::cvar::SetFlagByName("skate3_android_texture_size_cap", "128");
+          SaveSimpleSettingsConfig(config_path_);
+        };
+        rows.push_back(std::move(row));
+      }
+      if (std::clamp(android_quality_profile_index_, 0, 2) == 2 &&
+          HasCvar("skate3_native_render_lw_update_refresh")) {
+        RowSpec row;
+        row.kind = RowSpec::kEnum;
+        row.label = "NPC Update Rate";
+        row.desc =
+            "How often ambient pedestrians and traffic advance their "
+            "simulation. Updates are phase-spread across frames, so lower "
+            "rates flatten the frame-time spikes crowds cause without "
+            "changing how many NPCs appear. Every 2nd Frame is imperceptible "
+            "for ambient characters; the player is never affected. Applies "
+            "immediately.";
+        for (const char* label : kNpcUpdateRateLabels) {
+          row.options.push_back(label);
+        }
+        row.index = &npc_update_rate_index_;
+        row.on_enum_change = [this](int value) {
+          npc_update_rate_index_ = std::clamp(
+              value, 0, static_cast<int>(kNpcUpdateRates.size()) - 1);
+          rex::cvar::SetFlagByName(
+              "skate3_native_render_lw_update_refresh",
+              std::to_string(kNpcUpdateRates[npc_update_rate_index_]));
+          SaveSimpleSettingsConfig(config_path_);
+        };
+        row.reset = [this] {
+          npc_update_rate_index_ = 1;  // Every 2nd frame: the Android default
+          rex::cvar::SetFlagByName("skate3_native_render_lw_update_refresh",
+                                   "2");
+          SaveSimpleSettingsConfig(config_path_);
+        };
+        rows.push_back(std::move(row));
+      }
+      if (std::clamp(android_quality_profile_index_, 0, 2) == 2 &&
+          HasCvar("skate3_native_render_guest_static_refresh")) {
+        RowSpec row;
+        row.kind = RowSpec::kEnum;
+        row.label = "World Update Rate";
+        row.desc =
+            "How often the game rebuilds its draw lists for static world "
+            "geometry; cached lists are replayed in between, while moving "
+            "objects always refresh every frame. Buildings don't move, so "
+            "lower rates are a near-free CPU saving - the only cost is newly "
+            "streamed geometry appearing a fraction of a second later. Set "
+            "Every Frame if any surface animation (billboards, water) looks "
+            "frozen. Applies immediately.";
+        for (const char* label : kWorldRefreshLabels) {
+          row.options.push_back(label);
+        }
+        row.index = &world_refresh_index_;
+        row.on_enum_change = [this](int value) {
+          world_refresh_index_ = std::clamp(
+              value, 0, static_cast<int>(kWorldRefreshRates.size()) - 1);
+          rex::cvar::SetFlagByName(
+              "skate3_native_render_guest_static_refresh",
+              std::to_string(kWorldRefreshRates[world_refresh_index_]));
+          SaveSimpleSettingsConfig(config_path_);
+        };
+        row.reset = [this] {
+          world_refresh_index_ =
+              static_cast<int>(kWorldRefreshRates.size()) - 1;  // 8: handheld
+          rex::cvar::SetFlagByName("skate3_native_render_guest_static_refresh",
+                                   "8");
+          SaveSimpleSettingsConfig(config_path_);
+        };
+        rows.push_back(std::move(row));
+      }
+#endif
       if (HasRendererChoice() || HasMsaaCvar() || HasShadowQualityCvars() ||
           HasCvar("skate3_native_render_scene_ssao") || HasDrawDistanceCvars()) {
         header("Graphics");
